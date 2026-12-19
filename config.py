@@ -37,6 +37,28 @@ class Settings(BaseSettings):
     CONFIDENCE_THRESHOLD: int = 70
     DATABASE_URL: str = "sqlite:///nexus.db"
 
+    # -- Production / deployment --
+    # Base domain for tenant subdomains, for example example.com.
+    BASE_DOMAIN: str = ""
+    # Comma-separated hostnames. Wildcards such as *.example.com are supported.
+    ALLOWED_HOSTS: str = "localhost,127.0.0.1,testserver"
+    # Production mode disables API docs, forces HSTS, and enables safe defaults.
+    PRODUCTION_MODE: bool = False
+    # Allows sha256=demo_bypass only for local development with no base domain.
+    LOCAL_DEV_BYPASS: bool = False
+    # Comma-separated browser origins. Wildcard "*" is rejected.
+    CORS_ALLOW_ORIGINS: str = ""
+    MAX_REQUEST_BYTES: int = 1_048_576
+    RATE_LIMIT_ENABLED: bool = False
+    RATE_LIMIT_PER_MINUTE: int = 120
+    WEBHOOK_RATE_LIMIT_PER_MINUTE: int = 60
+    READY_MIN_FREE_BYTES: int = 104_857_600
+    SECURE_HEADERS: bool = True
+    DOCS_ENABLED: bool = True
+    LOG_LEVEL: str = "INFO"
+    # Set true only when Caddy or another trusted proxy sets X-Forwarded-For.
+    TRUST_PROXY_HEADERS: bool = False
+
     class Config:
         env_file = ".env"
 

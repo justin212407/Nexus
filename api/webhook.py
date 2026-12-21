@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+from contextlib import nullcontext
 from typing import Set
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
@@ -13,16 +14,27 @@ from config import settings
 from db import ops as db_ops
 from models.ticket import TicketContext
 from pipeline.graph import nexus_graph
+from tenants.context import get_current_tenant, tenant_context
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-# In-memory dedup store
-# Prevents duplicate Intercom retries from launching multiple runs
-active_ticket_runs: Set[str] = set()
+# In-memory dedup store keyed by (tenant_id, ticket_id) when tenant context is bound
+# (and accepting bare ticket_id strings for legacy single-tenant tests).
+active_ticket_runs: Set[tuple[str, str] | str] = set()
 
 # Optional lock for concurrent access safety
 ticket_lock = asyncio.Lock()
+
+
+def _active_run_key(ticket_id: str, tenant_id: str | None = None) -> tuple[str, str] | str:
+    resolved = tenant_id
+    if resolved is None:
+        ctx = get_current_tenant()
+        resolved = ctx.tenant_id if ctx is not None else None
+    if resolved:
+        return (resolved, ticket_id)
+    return ticket_id
 
 
 def demo_bypass_allowed() -> bool:
@@ -121,7 +133,7 @@ def check_coral_sources_health() -> dict:
     }
 
 
-async def run_pipeline(ticket: TicketContext):
+async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
     """
     Executes the Nexus graph pipeline for a ticket.
     Sends SSE lifecycle events:
@@ -130,70 +142,73 @@ async def run_pipeline(ticket: TicketContext):
     - completed
     - error
     """
+    run_key = _active_run_key(ticket.ticket_id, tenant_id=tenant_id)
+    ctx_manager = tenant_context(tenant_id) if tenant_id else nullcontext()
 
     try:
-        # START EVENT
-        await broadcast({
-            "event": "started",
-            "ticket_id": ticket.ticket_id,
-            "customer_email": ticket.customer_email,
-            "message_body": ticket.message_body,
-            "environment": "demo" if settings.DEMO_MODE else "live",
-            "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-        })
+        with ctx_manager:
+            # START EVENT
+            await broadcast({
+                "event": "started",
+                "ticket_id": ticket.ticket_id,
+                "customer_email": ticket.customer_email,
+                "message_body": ticket.message_body,
+                "environment": "demo" if settings.DEMO_MODE else "live",
+                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            })
 
-        # CHECK SOURCES HEALTH
-        health = check_coral_sources_health()
-        await broadcast({
-            "event": "sources_checked",
-            "ticket_id": ticket.ticket_id,
-            "available_sources": health["available_sources"],
-            "source_count": health["count"],
-            "healthy": health["healthy"],
-        })
+            # CHECK SOURCES HEALTH
+            health = check_coral_sources_health()
+            await broadcast({
+                "event": "sources_checked",
+                "ticket_id": ticket.ticket_id,
+                "available_sources": health["available_sources"],
+                "source_count": health["count"],
+                "healthy": health["healthy"],
+            })
 
-        # Run graph
-        final_state = await nexus_graph.ainvoke({
-            "ticket": ticket
-        })
+            # Run graph
+            final_state = await nexus_graph.ainvoke({
+                "ticket": ticket
+            })
 
-        await broadcast({
-            "event": "coral_done",
-            "ticket_id": ticket.ticket_id,
-            "row_count": len(final_state.get("result_set", [])),
-        })
+            await broadcast({
+                "event": "coral_done",
+                "ticket_id": ticket.ticket_id,
+                "row_count": len(final_state.get("result_set", [])),
+            })
 
-        signals_found = []
-        if getattr(final_state.get("sentry_signal"), "found", False):
-            signals_found.append("sentry")
-        if getattr(final_state.get("slack_signal"), "found", False):
-            signals_found.append("slack")
-        if getattr(final_state.get("deploy_signal"), "found", False):
-            signals_found.append("deploy")
-        if getattr(final_state.get("linear_signal"), "found", False):
-            signals_found.append("linear")
+            signals_found = []
+            if getattr(final_state.get("sentry_signal"), "found", False):
+                signals_found.append("sentry")
+            if getattr(final_state.get("slack_signal"), "found", False):
+                signals_found.append("slack")
+            if getattr(final_state.get("deploy_signal"), "found", False):
+                signals_found.append("deploy")
+            if getattr(final_state.get("linear_signal"), "found", False):
+                signals_found.append("linear")
 
-        await broadcast({
-            "event": "signal_done",
-            "ticket_id": ticket.ticket_id,
-            "signals_found": signals_found,
-        })
+            await broadcast({
+                "event": "signal_done",
+                "ticket_id": ticket.ticket_id,
+                "signals_found": signals_found,
+            })
 
-        brief = final_state.get("brief")
+            brief = final_state.get("brief")
 
-        await broadcast({
-            "event": "synthesis_done",
-            "ticket_id": ticket.ticket_id,
-            "confidence_pct": brief.confidence_pct if brief else 0,
-            "root_cause": brief.root_cause if brief else "unknown",
-        })
+            await broadcast({
+                "event": "synthesis_done",
+                "ticket_id": ticket.ticket_id,
+                "confidence_pct": brief.confidence_pct if brief else 0,
+                "root_cause": brief.root_cause if brief else "unknown",
+            })
 
-        # SUCCESS EVENT
-        await broadcast({
-            "event": "completed",
-            "ticket_id": ticket.ticket_id,
-            "brief": brief.model_dump() if brief else None,
-        })
+            # SUCCESS EVENT
+            await broadcast({
+                "event": "completed",
+                "ticket_id": ticket.ticket_id,
+                "brief": brief.model_dump() if brief else None,
+            })
 
     except Exception as e:
         # ERROR EVENT
@@ -207,6 +222,7 @@ async def run_pipeline(ticket: TicketContext):
     finally:
         # Cleanup dedup state
         async with ticket_lock:
+            active_ticket_runs.discard(run_key)
             active_ticket_runs.discard(ticket.ticket_id)
         logger.info(f"Pipeline cleanup completed for ticket {ticket.ticket_id}")
 
@@ -292,6 +308,10 @@ async def intercom_webhook(
             detail=f"Missing required field: {e}",
         )
 
+    current_tenant = get_current_tenant()
+    current_tenant_id = current_tenant.tenant_id if current_tenant is not None else None
+    run_key = _active_run_key(ticket.ticket_id, tenant_id=current_tenant_id)
+
     # DEDUP CHECK
     async with ticket_lock:
 
@@ -302,19 +322,20 @@ async def intercom_webhook(
             }
 
         # Intercom retry detected
-        if ticket.ticket_id in active_ticket_runs:
+        if run_key in active_ticket_runs or ticket.ticket_id in active_ticket_runs:
             return {
                 "status": "duplicate_ignored",
                 "ticket_id": ticket.ticket_id,
             }
 
         # Mark as active
-        active_ticket_runs.add(ticket.ticket_id)
+        active_ticket_runs.add(run_key)
 
     # QUEUE PIPELINE (health check moved inside run_pipeline to keep webhook response fast)
     background_tasks.add_task(
         run_pipeline,
         ticket,
+        tenant_id=current_tenant_id,
     )
 
     # Return response immediately

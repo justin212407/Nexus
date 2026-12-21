@@ -21,6 +21,7 @@ from db.control import (
 from db.migrations import (
     get_applied_migrations,
     main as migrations_cli_main,
+    migrate_all_tenants,
     migrate_control_db,
     migrate_tenant_db,
     run_migrations,
@@ -45,12 +46,13 @@ from tenants.service import (
     create_tenant,
     delete_tenant,
     get_tenant_by_id,
+    get_tenant_by_slug,
     set_custom_domain,
     tenant_db_path,
     tenant_dir_path,
     update_tenant_status,
 )
-from tenants.slugs import RESERVED_SLUGS, is_valid_slug, validate_slug
+from tenants.slugs import RESERVED_SLUGS, is_valid_slug, validate_slug, validate_tenant_id
 
 EXPECTED_RESERVED_SLUGS = (
     "www",
@@ -610,3 +612,192 @@ def test_init_db_migrates_control_and_existing_tenants():
     assert summary["control"].current_version == "0001_initial"
     assert summary["tenants"][tenant_a.id].current_version == "0001_initial"
     assert control_database_path().exists()
+
+
+def test_slug_and_tenant_id_reject_trailing_newlines():
+    with pytest.raises(InvalidTenantSlugError):
+        validate_slug("beta\n")
+    with pytest.raises(TenantNotFoundError):
+        validate_tenant_id("ten_1234\n")
+
+
+def test_migration_runner_splits_multiple_statements_on_one_line(tmp_path):
+    mig_dir = tmp_path / "migs"
+    mig_dir.mkdir()
+    (mig_dir / "0001_inline.sql").write_text(
+        "CREATE TABLE a(id INTEGER); INSERT INTO a VALUES (1); INSERT INTO a VALUES (2);\n",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "inline.db"
+    result = run_migrations(db_path, mig_dir, target="inline")
+    assert result.applied == ("0001_inline",)
+    conn = sqlite3.connect(db_path)
+    try:
+        rows = [r[0] for r in conn.execute("SELECT id FROM a ORDER BY id").fetchall()]
+        assert rows == [1, 2]
+    finally:
+        conn.close()
+
+
+def test_migrate_all_tenants_does_not_recreate_missing_active_db():
+    tenant, _ = create_tenant("missing-db", "Missing DB")
+    db_path = tenant_db_path(tenant.id)
+    assert db_path.exists()
+    db_path.unlink()
+
+    results = migrate_all_tenants()
+    assert tenant.id not in results
+    assert not db_path.exists()
+
+
+def test_migrations_cli_refuses_deleted_tenant():
+    tenant, _ = create_tenant("cli-deleted", "CLI Deleted")
+    delete_tenant(tenant.id, archive=False)
+    assert not tenant_db_path(tenant.id).exists()
+
+    with pytest.raises(TenantStatusError):
+        migrations_cli_main(["--tenant", tenant.id])
+    assert not tenant_db_path(tenant.id).exists()
+
+
+def test_check_disk_space_enforces_threshold_on_tenant_storage(monkeypatch, tmp_path):
+    from collections import namedtuple
+    from security import health as readiness
+
+    Usage = namedtuple("Usage", ["total", "used", "free"])
+    control_dir = control_database_path().parent.resolve()
+    tenant_dir = (tmp_path / "separate_tenants").resolve()
+    tenant_dir.mkdir()
+    monkeypatch.setattr(settings, "TENANTS_DATA_DIR", str(tenant_dir))
+    monkeypatch.setattr(settings, "READY_MIN_FREE_BYTES", 100 * 1024 * 1024)
+
+    def fake_disk_usage(path):
+        resolved = Path(path).resolve()
+        if resolved == tenant_dir:
+            return Usage(1000, 999, 1024)
+        return Usage(10**12, 0, 10**12)
+
+    monkeypatch.setattr(readiness.shutil, "disk_usage", fake_disk_usage)
+    ok, _ = readiness.check_disk_space()
+    assert ok is False
+
+
+def test_legacy_database_migrates_into_empty_default_tenant(monkeypatch, tmp_path):
+    from db.models import CREATE_INCIDENTS_TABLE, CREATE_INDEXES
+
+    legacy_db = tmp_path / "legacy_nexus.db"
+    conn = sqlite3.connect(legacy_db)
+    conn.execute(CREATE_INCIDENTS_TABLE)
+    conn.execute(
+        """CREATE TABLE ticket_reviews (
+            ticket_id TEXT PRIMARY KEY REFERENCES incidents(ticket_id),
+            environment TEXT NOT NULL, message_body TEXT NOT NULL,
+            received_at TEXT NOT NULL, resolved_at TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE review_actions (
+            request_id TEXT PRIMARY KEY,
+            ticket_id TEXT NOT NULL REFERENCES ticket_reviews(ticket_id),
+            action TEXT NOT NULL, content TEXT NOT NULL, destination TEXT NOT NULL,
+            created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now'))
+        )"""
+    )
+    for idx in CREATE_INDEXES:
+        conn.execute(idx)
+    conn.execute(
+        """INSERT INTO incidents (ticket_id, customer_email, root_cause, confidence_pct,
+           severity, affected_service, brief_json)
+           VALUES ('legacy-1', 'old@example.com', 'known_bug', 90, 'high', 'Billing', '{}')"""
+    )
+    conn.execute(
+        """INSERT INTO ticket_reviews (ticket_id, environment, message_body, received_at)
+           VALUES ('legacy-1', 'demo', 'Legacy body', '2026-01-01T00:00:00Z')"""
+    )
+    conn.commit()
+    conn.close()
+
+    fresh_control = tmp_path / "fresh_control.db"
+    fresh_tenants = tmp_path / "fresh_tenants"
+    monkeypatch.setattr(settings, "CONTROL_DATABASE_URL", f"sqlite:///{fresh_control}")
+    monkeypatch.setattr(settings, "TENANTS_DATA_DIR", str(fresh_tenants))
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{legacy_db}")
+    monkeypatch.setattr(settings, "BASE_DOMAIN", "")
+    monkeypatch.setattr(settings, "PRODUCTION_MODE", False)
+
+    init_db()
+    default_tenant = get_tenant_by_slug(settings.DEFAULT_TENANT_SLUG)
+    assert default_tenant is not None
+    with tenant_context(default_tenant.id):
+        assert ops.ticket_exists("legacy-1") is True
+        briefs = ops.get_recent_briefs()
+        assert len(briefs) == 1
+        assert briefs[0]["ticket_id"] == "legacy-1"
+
+
+def test_webhook_in_flight_dedup_is_scoped_per_tenant(monkeypatch):
+    import json as json_mod
+    from api import webhook
+
+    tenant_a, _ = create_tenant("hook-alpha", "Hook Alpha")
+    tenant_b, _ = create_tenant("hook-beta", "Hook Beta")
+
+    scheduled = []
+
+    def fake_add_task(self, func, *args, **kwargs):
+        scheduled.append((args, kwargs))
+
+    monkeypatch.setattr(webhook.BackgroundTasks, "add_task", fake_add_task)
+    monkeypatch.setattr(settings, "BASE_DOMAIN", "example.com")
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", "example.com,*.example.com")
+    monkeypatch.setattr(settings, "DEMO_MODE", False)
+    monkeypatch.setattr(settings, "INTERCOM_WEBHOOK_SECRET", "test-secret")
+    webhook.active_ticket_runs.clear()
+
+    body_dict = {
+        "data": {
+            "item": {
+                "id": "shared-hook-ticket",
+                "user": {"email": "u@example.com"},
+                "conversation_message": {"body": "Need help"},
+                "created_at": "2026-01-01T00:00:00+00:00",
+                "tags": {"tags": []},
+            }
+        }
+    }
+    raw_body = json_mod.dumps(body_dict).encode()
+    import hashlib
+    import hmac
+
+    sig = "sha256=" + hmac.new(b"test-secret", raw_body, hashlib.sha256).hexdigest()
+
+    app = create_app()
+    res_a = TestClient(app, base_url="http://hook-alpha.example.com").post(
+        "/webhook/intercom",
+        content=raw_body,
+        headers={"X-Hub-Signature-256": sig},
+    )
+    assert res_a.status_code == 200
+    assert res_a.json()["status"] == "queued"
+
+    # Retry for Tenant A while in-flight -> duplicate_ignored
+    res_a_retry = TestClient(app, base_url="http://hook-alpha.example.com").post(
+        "/webhook/intercom",
+        content=raw_body,
+        headers={"X-Hub-Signature-256": sig},
+    )
+    assert res_a_retry.status_code == 200
+    assert res_a_retry.json()["status"] == "duplicate_ignored"
+
+    # Same ticket_id for Tenant B while Tenant A is still in-flight -> queued!
+    res_b = TestClient(app, base_url="http://hook-beta.example.com").post(
+        "/webhook/intercom",
+        content=raw_body,
+        headers={"X-Hub-Signature-256": sig},
+    )
+    assert res_b.status_code == 200
+    assert res_b.json()["status"] == "queued"
+    assert len(scheduled) == 2
+    assert scheduled[0][1]["tenant_id"] == tenant_a.id
+    assert scheduled[1][1]["tenant_id"] == tenant_b.id
+    webhook.active_ticket_runs.clear()

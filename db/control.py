@@ -41,20 +41,32 @@ def init_control_db():
 
 
 @contextmanager
-def get_control_session() -> Generator[sqlite3.Connection, None, None]:
-    """Open a transactional SQLite connection to the global control database."""
+def get_control_session(*, immediate: bool = False) -> Generator[sqlite3.Connection, None, None]:
+    """Open a transactional SQLite connection to the global control database.
+
+    Pass ``immediate=True`` to acquire a SQLite write lock before reading
+    (``BEGIN IMMEDIATE``) for race-safe check-then-write transitions.
+    """
     path = control_database_path()
     path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(path)
+    conn = sqlite3.connect(path, isolation_level=None if immediate else "")
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA foreign_keys=ON")
+    if immediate:
+        conn.execute("BEGIN IMMEDIATE")
     try:
         yield conn
-        conn.commit()
+        if immediate:
+            conn.execute("COMMIT")
+        else:
+            conn.commit()
     except Exception:
-        conn.rollback()
+        if immediate:
+            conn.execute("ROLLBACK")
+        else:
+            conn.rollback()
         raise
     finally:
         conn.close()

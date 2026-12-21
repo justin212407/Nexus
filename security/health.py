@@ -62,12 +62,17 @@ def check_data_directory() -> tuple[bool, str]:
 
 
 def check_disk_space() -> tuple[bool, str]:
-    """Check that enough free disk space remains for the database directory."""
+    """Check that enough free disk space remains for both control and tenant storage."""
     try:
-        directory = database_path().parent
-        directory.mkdir(parents=True, exist_ok=True)
-        free_bytes = shutil.disk_usage(directory).free
-        ok = free_bytes >= settings.READY_MIN_FREE_BYTES
-        return ok, f"{free_bytes // (1024 * 1024)} MB free"
+        directories = (database_path().parent, tenants_data_dir())
+        min_free_bytes: int | None = None
+        for directory in directories:
+            directory.mkdir(parents=True, exist_ok=True)
+            free_bytes = shutil.disk_usage(directory).free
+            if min_free_bytes is None or free_bytes < min_free_bytes:
+                min_free_bytes = free_bytes
+        assert min_free_bytes is not None
+        ok = min_free_bytes >= settings.READY_MIN_FREE_BYTES
+        return ok, f"{min_free_bytes // (1024 * 1024)} MB free"
     except Exception as exc:
         return False, exc.__class__.__name__

@@ -44,23 +44,110 @@ class MigrationResult:
 
 
 def _split_sql_statements(sql: str) -> Iterator[str]:
-    """Yield complete SQL statements from a migration file."""
-    buffer: list[str] = []
-    for line in sql.splitlines():
-        stripped = line.strip()
-        if not buffer and (not stripped or stripped.startswith("--")):
-            continue
-        buffer.append(line)
-        candidate = "\n".join(buffer)
-        if sqlite3.complete_statement(candidate):
-            statement = candidate.strip()
-            if statement:
-                yield statement
-            buffer = []
+    """Yield individual complete SQL statements, including multiple statements per line.
 
-    remainder = "\n".join(buffer).strip()
-    if remainder:
+    Tracks SQL string literals, quoted identifiers, and line/block comments,
+    using ``sqlite3.complete_statement`` on semicolons so compound statements
+    such as triggers (``BEGIN ... END;``) are not split prematurely.
+    """
+    buf: list[str] = []
+    i = 0
+    length = len(sql)
+    in_single = False
+    in_double = False
+    in_line_comment = False
+    in_block_comment = False
+
+    while i < length:
+        ch = sql[i]
+        nxt = sql[i + 1] if i + 1 < length else ""
+
+        if in_line_comment:
+            buf.append(ch)
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+
+        if in_block_comment:
+            buf.append(ch)
+            if ch == "*" and nxt == "/":
+                buf.append(nxt)
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if in_single:
+            buf.append(ch)
+            if ch == "'" and nxt == "'":
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if in_double:
+            buf.append(ch)
+            if ch == '"' and nxt == '"':
+                buf.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+
+        if ch == "-" and nxt == "-":
+            buf.append(ch)
+            buf.append(nxt)
+            in_line_comment = True
+            i += 2
+            continue
+
+        if ch == "/" and nxt == "*":
+            buf.append(ch)
+            buf.append(nxt)
+            in_block_comment = True
+            i += 2
+            continue
+
+        if ch == "'":
+            in_single = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_double = True
+            buf.append(ch)
+            i += 1
+            continue
+
+        buf.append(ch)
+        if ch == ";":
+            candidate = "".join(buf)
+            if sqlite3.complete_statement(candidate):
+                statement = candidate.strip()
+                if statement and not _is_comment_only(statement):
+                    yield statement
+                buf = []
+        i += 1
+
+    remainder = "".join(buf).strip()
+    if remainder and not _is_comment_only(remainder):
         yield remainder
+
+
+def _is_comment_only(statement: str) -> bool:
+    for line in statement.splitlines():
+        stripped = line.strip()
+        if stripped and not stripped.startswith("--"):
+            return False
+    return True
 
 
 def _discover_migrations(migrations_dir: Path) -> list[tuple[str, Path]]:
@@ -182,7 +269,7 @@ def migrate_all_tenants() -> dict[str, MigrationResult]:
     results: dict[str, MigrationResult] = {}
     for tenant in list_tenants(include_deleted=False):
         db_path = tenant_db_path(tenant.id)
-        if db_path.exists() or tenant.status in ("pending", "active"):
+        if db_path.exists() or tenant.status == "pending":
             results[tenant.id] = migrate_tenant_db(db_path, tenant_id=tenant.id)
     return results
 
@@ -210,13 +297,22 @@ def main(argv: list[str] | None = None) -> int:
 
     if not args.control_only:
         if args.tenant_id:
-            from tenants.errors import TenantNotFoundError
+            from tenants.errors import TenantNotFoundError, TenantStatusError
             from tenants.service import get_tenant_by_id, tenant_db_path
 
             tenant = get_tenant_by_id(args.tenant_id)
             if tenant is None:
                 raise TenantNotFoundError(f"Unknown tenant: {args.tenant_id}")
-            result = migrate_tenant_db(tenant_db_path(tenant.id), tenant_id=tenant.id)
+            if tenant.status == "deleted":
+                raise TenantStatusError(
+                    f"Cannot migrate deleted tenant: {tenant.id}"
+                )
+            db_path = tenant_db_path(tenant.id)
+            if tenant.status != "pending" and not db_path.exists():
+                raise TenantNotFoundError(
+                    f"Database file does not exist for tenant '{tenant.id}'"
+                )
+            result = migrate_tenant_db(db_path, tenant_id=tenant.id)
             report["tenants"] = {tenant.id: result.to_dict()}
         else:
             tenant_results = migrate_all_tenants()

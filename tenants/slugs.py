@@ -29,10 +29,10 @@ RESERVED_SLUGS: frozenset[str] = frozenset(
 
 _SLUG_MIN_LENGTH = 3
 _SLUG_MAX_LENGTH = 63
-_SLUG_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])$")
+_SLUG_PATTERN = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])\Z")
 
 # Strict identifier format: prevents '/', '\', '..', leading dots, spaces, and NUL bytes.
-_TENANT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_TENANT_ID_PATTERN = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
 
 
 def validate_slug(slug: str) -> str:
@@ -45,7 +45,7 @@ def validate_slug(slug: str) -> str:
             f"Tenant slug must be between {_SLUG_MIN_LENGTH} and {_SLUG_MAX_LENGTH} characters"
         )
 
-    if "--" in slug or not _SLUG_PATTERN.match(slug):
+    if "--" in slug or not _SLUG_PATTERN.fullmatch(slug):
         raise InvalidTenantSlugError(
             "Tenant slug must contain only lowercase ASCII letters, digits, and single internal hyphens"
         )
@@ -67,6 +67,6 @@ def is_valid_slug(slug: str) -> bool:
 
 def validate_tenant_id(tenant_id: str) -> str:
     """Validate a tenant ID before using it in any database lookup or filesystem path."""
-    if not isinstance(tenant_id, str) or not _TENANT_ID_PATTERN.match(tenant_id):
+    if not isinstance(tenant_id, str) or not _TENANT_ID_PATTERN.fullmatch(tenant_id):
         raise TenantNotFoundError("Invalid tenant identifier")
     return tenant_id

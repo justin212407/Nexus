@@ -203,12 +203,13 @@ def create_tenant(
     normalized_domain = normalize_host(custom_domain) if custom_domain else None
     serialized_settings = json.dumps(settings_dict or {}, sort_keys=True)
 
-    with get_control_session() as conn:
+    with get_control_session(immediate=True) as conn:
         existing_row = conn.execute(
             "SELECT * FROM tenants WHERE slug = ?",
             (validated_slug,),
         ).fetchone()
 
+        created_new = False
         if existing_row is not None:
             existing = _row_to_record(existing_row)
             if existing.status == "deleted":
@@ -232,16 +233,17 @@ def create_tenant(
                 )
 
             now = _utc_now()
+            # Insert as pending first so a crash before DB initialization never
+            # leaves an active tenant row without a provisioned SQLite file.
             conn.execute(
                 """INSERT INTO tenants
                    (id, slug, display_name, status, custom_domain,
                     custom_domain_verified, settings_json, created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, 'pending', ?, ?, ?, ?, ?)""",
                 (
                     new_id,
                     validated_slug,
                     clean_display_name,
-                    status,
                     normalized_domain,
                     1 if (normalized_domain and custom_domain_verified) else 0,
                     serialized_settings,
@@ -254,10 +256,27 @@ def create_tenant(
                 (new_id,),
             ).fetchone()
             record = _row_to_record(inserted)
+            created_new = True
 
     db_path = tenant_db_path(record.id)
     db_path.parent.mkdir(parents=True, exist_ok=True)
     migration_result = migrate_tenant_db(db_path, tenant_id=record.id)
+
+    if status != "pending" and (created_new or record.status == "pending"):
+        now = _utc_now()
+        with get_control_session(immediate=True) as conn:
+            conn.execute(
+                """UPDATE tenants
+                   SET status = ?, updated_at = ?
+                   WHERE id = ? AND status = 'pending'""",
+                (status, now, record.id),
+            )
+            refreshed = conn.execute(
+                "SELECT * FROM tenants WHERE id = ?",
+                (record.id,),
+            ).fetchone()
+            if refreshed is not None:
+                record = _row_to_record(refreshed)
 
     logger.info(
         "tenant_provisioned tenant_id=%s slug=%s status=%s schema_version=%s",
@@ -276,7 +295,7 @@ def update_tenant_status(tenant_id: str, status: str) -> TenantRecord:
         raise TenantStatusError(f"Unsupported tenant status: {status!r}")
 
     now = _utc_now()
-    with get_control_session() as conn:
+    with get_control_session(immediate=True) as conn:
         row = conn.execute(
             "SELECT * FROM tenants WHERE id = ?",
             (validated_id,),
@@ -288,12 +307,22 @@ def update_tenant_status(tenant_id: str, status: str) -> TenantRecord:
             raise TenantStatusError("Deleted tenants cannot be reactivated")
 
         deleted_at = row["deleted_at"] or (now if status == "deleted" else None)
-        conn.execute(
-            """UPDATE tenants
-               SET status = ?, updated_at = ?, deleted_at = ?
-               WHERE id = ?""",
-            (status, now, deleted_at, validated_id),
-        )
+        if status == "deleted":
+            conn.execute(
+                """UPDATE tenants
+                   SET status = 'deleted', updated_at = ?, deleted_at = COALESCE(deleted_at, ?)
+                   WHERE id = ?""",
+                (now, deleted_at, validated_id),
+            )
+        else:
+            cursor = conn.execute(
+                """UPDATE tenants
+                   SET status = ?, updated_at = ?, deleted_at = NULL
+                   WHERE id = ? AND status != 'deleted'""",
+                (status, now, validated_id),
+            )
+            if cursor.rowcount == 0:
+                raise TenantStatusError("Deleted tenants cannot be reactivated")
         updated = conn.execute(
             "SELECT * FROM tenants WHERE id = ?",
             (validated_id,),

@@ -7,7 +7,7 @@ import logging
 import re
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -247,6 +247,7 @@ async def signup(payload: SignupRequest, request: Request):
     migrate_tenant_db(db_path, tenant_id=tenant_id)
 
     base_url = build_tenant_base_url(validated_slug, request)
+    email_sent = True
     try:
         await send_verification_email(
             to_email=normalized_email,
@@ -255,20 +256,23 @@ async def signup(payload: SignupRequest, request: Request):
             raw_token=created_token.raw_token,
             base_url=base_url,
         )
-    except EmailDeliveryError as exc:
+    except EmailDeliveryError:
+        email_sent = False
         logger.error("signup_verification_email_failed tenant_id=%s", tenant_id)
-        raise HTTPException(
-            status_code=503,
-            detail="Unable to send verification email. Please try again later.",
-        ) from exc
 
+    message = (
+        "Workspace created. Please check your email to verify your account."
+        if email_sent
+        else "Workspace created, but the verification email could not be delivered. Use /auth/verify-email/resend to request a new link."
+    )
     return {
         "status": "pending_verification",
         "tenant_id": tenant_id,
         "slug": validated_slug,
         "display_name": clean_display_name,
         "email": normalized_email,
-        "message": "Workspace created. Please check your email to verify your account.",
+        "email_sent": email_sent,
+        "message": message,
     }
 
 
@@ -310,6 +314,13 @@ async def verify_email(payload: VerifyEmailRequest, request: Request):
         if tenant_row["status"] == "suspended":
             raise HTTPException(status_code=403, detail="Tenant suspended")
 
+        # Preserve the provisioning precondition: ensure the tenant SQLite DB
+        # exists and is migrated before promoting a pending tenant to active.
+        if tenant_row["status"] == "pending":
+            db_path = tenant_db_path(consumed.tenant_id)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+            migrate_tenant_db(db_path, tenant_id=consumed.tenant_id)
+
         conn.execute(
             """UPDATE users
                SET email_verified_at = COALESCE(email_verified_at, ?), updated_at = ?
@@ -349,8 +360,52 @@ async def verify_email(payload: VerifyEmailRequest, request: Request):
     }
 
 
+async def _deliver_verification_email_safe(
+    *,
+    tenant_id: str,
+    to_email: str,
+    tenant_slug: str,
+    display_name: str,
+    raw_token: str,
+    base_url: str,
+) -> None:
+    try:
+        await send_verification_email(
+            to_email=to_email,
+            tenant_slug=tenant_slug,
+            display_name=display_name,
+            raw_token=raw_token,
+            base_url=base_url,
+        )
+    except EmailDeliveryError:
+        logger.error("verification_resend_email_failed tenant_id=%s", tenant_id)
+
+
+async def _deliver_password_reset_email_safe(
+    *,
+    tenant_id: str,
+    to_email: str,
+    tenant_slug: str,
+    raw_token: str,
+    base_url: str,
+) -> None:
+    try:
+        await send_password_reset_email(
+            to_email=to_email,
+            tenant_slug=tenant_slug,
+            raw_token=raw_token,
+            base_url=base_url,
+        )
+    except EmailDeliveryError:
+        logger.error("password_reset_email_failed tenant_id=%s", tenant_id)
+
+
 @router.post("/verify-email/resend")
-async def resend_verification(payload: ResendVerificationRequest, request: Request):
+async def resend_verification(
+    payload: ResendVerificationRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
     """Resend an email verification link without revealing account existence."""
     client_ip = get_client_ip(request)
     normalized_email = _normalize_email(payload.email)
@@ -397,19 +452,15 @@ async def resend_verification(payload: ResendVerificationRequest, request: Reque
 
         if created_token is not None:
             base_url = build_tenant_base_url(tenant.slug, request)
-            try:
-                await send_verification_email(
-                    to_email=normalized_email,
-                    tenant_slug=tenant.slug,
-                    display_name=tenant.display_name,
-                    raw_token=created_token.raw_token,
-                    base_url=base_url,
-                )
-            except EmailDeliveryError:
-                logger.error(
-                    "verification_resend_email_failed tenant_id=%s",
-                    tenant.id,
-                )
+            background_tasks.add_task(
+                _deliver_verification_email_safe,
+                tenant_id=tenant.id,
+                to_email=normalized_email,
+                tenant_slug=tenant.slug,
+                display_name=tenant.display_name,
+                raw_token=created_token.raw_token,
+                base_url=base_url,
+            )
 
     return _GENERIC_RESEND_RESPONSE
 
@@ -567,7 +618,11 @@ async def me(session: AuthenticatedSession = Depends(require_session)):
 
 
 @router.post("/password-reset/request")
-async def password_reset_request(payload: PasswordResetRequest, request: Request):
+async def password_reset_request(
+    payload: PasswordResetRequest,
+    request: Request,
+    background_tasks: BackgroundTasks,
+):
     """Issue a single-use 1h password reset email with a uniform response."""
     client_ip = get_client_ip(request)
     normalized_email = _normalize_email(payload.email)
@@ -609,18 +664,14 @@ async def password_reset_request(payload: PasswordResetRequest, request: Request
 
             if created_token is not None:
                 base_url = build_tenant_base_url(tenant.slug, request)
-                try:
-                    await send_password_reset_email(
-                        to_email=normalized_email,
-                        tenant_slug=tenant.slug,
-                        raw_token=created_token.raw_token,
-                        base_url=base_url,
-                    )
-                except EmailDeliveryError:
-                    logger.error(
-                        "password_reset_email_failed tenant_id=%s",
-                        tenant.id,
-                    )
+                background_tasks.add_task(
+                    _deliver_password_reset_email_safe,
+                    tenant_id=tenant.id,
+                    to_email=normalized_email,
+                    tenant_slug=tenant.slug,
+                    raw_token=created_token.raw_token,
+                    base_url=base_url,
+                )
 
     return _GENERIC_RESET_RESPONSE
 

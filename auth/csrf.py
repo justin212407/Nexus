@@ -65,7 +65,10 @@ def _origin_matches_request(raw_origin_url: str, request: Request) -> bool:
     if not raw_origin_url or raw_origin_url.strip().lower() == "null":
         return False
 
-    parsed = urlparse(raw_origin_url.strip())
+    try:
+        parsed = urlparse(raw_origin_url.strip())
+    except ValueError:
+        return False
     scheme = parsed.scheme.lower()
     if scheme not in ("http", "https") or not parsed.netloc:
         return False
@@ -117,7 +120,10 @@ def validate_csrf_token(request: Request, expected_csrf_token: str) -> None:
     if (
         not provided
         or not expected_csrf_token
-        or not hmac.compare_digest(provided, expected_csrf_token)
+        or not hmac.compare_digest(
+            provided.encode("utf-8"),
+            expected_csrf_token.encode("utf-8"),
+        )
     ):
         raise HTTPException(
             status_code=403,

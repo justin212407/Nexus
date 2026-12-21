@@ -33,7 +33,7 @@ class AuthRateLimiter:
 
     def __init__(self) -> None:
         self._hits: dict[str, deque[float]] = defaultdict(deque)
-        self._failures: dict[tuple[str, str], int] = defaultdict(int)
+        self._failures: dict[tuple[str, str], tuple[int, float]] = {}
         self._locked_until: dict[tuple[str, str], float] = {}
         self._lock = Lock()
         self._last_cleanup = time.monotonic()
@@ -130,8 +130,12 @@ class AuthRateLimiter:
                 self._locked_until.pop(key, None)
                 self._failures.pop(key, None)
 
-            count = self._failures[key] + 1
-            self._failures[key] = count
+            prev_count, prev_seen = self._failures.get(key, (0, 0.0))
+            if prev_seen and (now - prev_seen) > lockout_seconds:
+                prev_count = 0
+
+            count = prev_count + 1
+            self._failures[key] = (count, now)
             if count >= threshold:
                 self._locked_until[key] = now + lockout_seconds
                 return True, lockout_seconds
@@ -163,6 +167,22 @@ class AuthRateLimiter:
         ]
         for key in stale:
             self._hits.pop(key, None)
+
+        lockout_ttl = max(1, int(settings.LOGIN_LOCKOUT_MINUTES)) * 60
+        expired_locks = [
+            key for key, until in self._locked_until.items() if now >= until
+        ]
+        for key in expired_locks:
+            self._locked_until.pop(key, None)
+            self._failures.pop(key, None)
+
+        stale_failures = [
+            key
+            for key, (_, last_seen) in self._failures.items()
+            if (now - last_seen) > lockout_ttl and key not in self._locked_until
+        ]
+        for key in stale_failures:
+            self._failures.pop(key, None)
 
 
 auth_rate_limiter = AuthRateLimiter()

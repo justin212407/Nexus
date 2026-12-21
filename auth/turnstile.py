@@ -31,13 +31,16 @@ def is_turnstile_required() -> bool:
     """Return True whenever Turnstile must be enforced on signup.
 
     Fails closed in PRODUCTION_MODE, when TURNSTILE_ENABLED is true, or
-    whenever TURNSTILE_SECRET_KEY is configured. Skips only when explicitly
-    disabled in non-production development/test environments.
+    whenever TURNSTILE_SECRET_KEY is configured outside DEMO_MODE. In local
+    non-production DEMO_MODE without TURNSTILE_ENABLED, skips external calls
+    to Cloudflare to honor the DEMO_MODE contract.
     """
     if settings.PRODUCTION_MODE:
         return True
     if settings.TURNSTILE_ENABLED:
         return True
+    if settings.DEMO_MODE:
+        return False
     if settings.TURNSTILE_SECRET_KEY.strip():
         return True
     return False

@@ -83,7 +83,7 @@ def _signup_and_verify(
     display_name: str = "Acme Corp",
     email: str = "owner@acme.test",
     password: str = "CorrectHorseBatteryStaple99!",
-    scheme: str = "http",
+    scheme: str = "https",
 ) -> tuple[dict, str]:
     apex = TestClient(app, base_url=f"{scheme}://example.com")
     resp = apex.post(
@@ -113,7 +113,7 @@ def test_full_signup_verify_login_me_logout_lifecycle(auth_env, caplog):
     app = auth_env
     password = "SuperSecurePassword!2026"
 
-    apex = TestClient(app, base_url="http://example.com")
+    apex = TestClient(app, base_url="https://example.com")
     signup_resp = apex.post(
         "/auth/signup",
         json={
@@ -137,7 +137,7 @@ def test_full_signup_verify_login_me_logout_lifecycle(auth_env, caplog):
     assert tenant.status == "pending"
 
     # Unverified user cannot log in.
-    acme = TestClient(app, base_url="http://acme.example.com")
+    acme = TestClient(app, base_url="https://acme.example.com")
     unverified_login = acme.post(
         "/auth/login",
         json={"email": "owner@acme.test", "password": password},
@@ -210,7 +210,7 @@ def test_full_signup_verify_login_me_logout_lifecycle(auth_env, caplog):
     logout_resp = acme.post(
         "/auth/logout",
         headers={
-            "Origin": "http://acme.example.com",
+            "Origin": "https://acme.example.com",
             "X-CSRF-Token": csrf_token,
         },
     )
@@ -218,7 +218,7 @@ def test_full_signup_verify_login_me_logout_lifecycle(auth_env, caplog):
     assert logout_resp.json() == {"status": "logged_out"}
 
     # Revoked session cannot access /auth/me even if cookie is replayed.
-    replay_client = TestClient(app, base_url="http://acme.example.com")
+    replay_client = TestClient(app, base_url="https://acme.example.com")
     replay_client.cookies.set(settings.SESSION_COOKIE_NAME, raw_cookie)
     assert replay_client.get("/auth/me").status_code == 401
 
@@ -243,7 +243,7 @@ def test_full_signup_verify_login_me_logout_lifecycle(auth_env, caplog):
 
 def test_duplicate_slug_and_verification_resend(auth_env):
     app = auth_env
-    apex = TestClient(app, base_url="http://example.com")
+    apex = TestClient(app, base_url="https://example.com")
     first = apex.post(
         "/auth/signup",
         json={
@@ -270,7 +270,7 @@ def test_duplicate_slug_and_verification_resend(auth_env):
 
     # Verification resend returns identical generic response for existing and unknown email.
     auth_email.clear_outbox()
-    dupco = TestClient(app, base_url="http://dupco.example.com")
+    dupco = TestClient(app, base_url="https://dupco.example.com")
     existing_resend = dupco.post(
         "/auth/verify-email/resend",
         json={"email": "first@dupco.test"},
@@ -316,7 +316,7 @@ def test_cross_tenant_session_cookie_is_rejected(auth_env):
     _signup_and_verify(app, slug="alpha", email="user@alpha.test", password=password)
     _signup_and_verify(app, slug="beta", email="user@beta.test", password=password)
 
-    alpha = TestClient(app, base_url="http://alpha.example.com")
+    alpha = TestClient(app, base_url="https://alpha.example.com")
     login_resp = alpha.post(
         "/auth/login",
         json={"email": "user@alpha.test", "password": password},
@@ -330,14 +330,14 @@ def test_cross_tenant_session_cookie_is_rejected(auth_env):
     assert alpha.get("/auth/me").status_code == 200
 
     # Same cookie fails on beta host.
-    beta = TestClient(app, base_url="http://beta.example.com")
+    beta = TestClient(app, base_url="https://beta.example.com")
     beta.cookies.set(settings.SESSION_COOKIE_NAME, alpha_cookie)
     assert beta.get("/auth/me").status_code == 401
     assert (
         beta.post(
             "/auth/logout",
             headers={
-                "Origin": "http://beta.example.com",
+                "Origin": "https://beta.example.com",
                 "X-CSRF-Token": alpha_csrf,
             },
         ).status_code
@@ -345,7 +345,7 @@ def test_cross_tenant_session_cookie_is_rejected(auth_env):
     )
 
     # Same cookie fails on apex host.
-    apex = TestClient(app, base_url="http://example.com")
+    apex = TestClient(app, base_url="https://example.com")
     apex.cookies.set(settings.SESSION_COOKIE_NAME, alpha_cookie)
     assert apex.get("/auth/me").status_code == 401
 
@@ -364,8 +364,8 @@ def test_password_reset_revokes_all_sessions_and_token_cannot_be_reused(auth_env
     tenant_id = signup_data["tenant_id"]
 
     # Create two independent sessions for the same user.
-    client_one = TestClient(app, base_url="http://resetco.example.com")
-    client_two = TestClient(app, base_url="http://resetco.example.com")
+    client_one = TestClient(app, base_url="https://resetco.example.com")
+    client_two = TestClient(app, base_url="https://resetco.example.com")
     assert client_one.post(
         "/auth/login",
         json={"email": "owner@resetco.test", "password": old_password},
@@ -446,7 +446,7 @@ def test_email_tokens_cannot_be_reused_expired_or_consumed_concurrently(auth_env
     tenant_id = signup_data["tenant_id"]
 
     # Reusing verification token returns 400.
-    client = TestClient(app, base_url="http://tokenco.example.com")
+    client = TestClient(app, base_url="https://tokenco.example.com")
     assert client.post("/auth/verify-email", json={"token": verify_token}).status_code == 400
 
     with get_control_session() as conn:
@@ -503,7 +503,7 @@ def test_csrf_and_origin_enforcement_on_state_changing_auth_routes(auth_env):
     password = "CsrfProtectionPassword2026!"
     _signup_and_verify(app, slug="csrfco", email="owner@csrfco.test", password=password)
 
-    client = TestClient(app, base_url="http://csrfco.example.com")
+    client = TestClient(app, base_url="https://csrfco.example.com")
     login_resp = client.post(
         "/auth/login",
         json={"email": "owner@csrfco.test", "password": password},
@@ -515,7 +515,7 @@ def test_csrf_and_origin_enforcement_on_state_changing_auth_routes(auth_env):
     assert (
         client.post(
             "/auth/logout",
-            headers={"Origin": "http://csrfco.example.com"},
+            headers={"Origin": "https://csrfco.example.com"},
         ).status_code
         == 403
     )
@@ -525,7 +525,7 @@ def test_csrf_and_origin_enforcement_on_state_changing_auth_routes(auth_env):
         client.post(
             "/auth/logout",
             headers={
-                "Origin": "http://csrfco.example.com",
+                "Origin": "https://csrfco.example.com",
                 "X-CSRF-Token": "wrong-csrf-token",
             },
         ).status_code
@@ -549,7 +549,7 @@ def test_csrf_and_origin_enforcement_on_state_changing_auth_routes(auth_env):
         client.post(
             "/auth/logout",
             headers={
-                "Origin": "http://other.example.com",
+                "Origin": "https://other.example.com",
                 "X-CSRF-Token": csrf_token,
             },
         ).status_code
@@ -582,7 +582,7 @@ def test_csrf_and_origin_enforcement_on_state_changing_auth_routes(auth_env):
         client.post(
             "/auth/logout",
             headers={
-                "Referer": "http://csrfco.example.com/settings",
+                "Referer": "https://csrfco.example.com/settings",
                 "X-CSRF-Token": csrf_token,
             },
         ).status_code
@@ -603,7 +603,7 @@ def test_turnstile_verification_rejects_bots_and_fails_closed(auth_env, monkeypa
     monkeypatch.setattr(settings, "TURNSTILE_ENABLED", True)
     monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", "turnstile-test-secret")
 
-    apex = TestClient(app, base_url="http://example.com")
+    apex = TestClient(app, base_url="https://example.com")
 
     # Missing token returns explicit Turnstile error even on existing slug (no leak).
     missing_resp = apex.post(
@@ -682,7 +682,7 @@ def test_turnstile_verification_rejects_bots_and_fails_closed(auth_env, monkeypa
 
 def test_rate_limits_lockout_daily_cap_and_signup_kill_switch(auth_env, monkeypatch):
     app = auth_env
-    apex = TestClient(app, base_url="http://example.com")
+    apex = TestClient(app, base_url="https://example.com")
 
     # 1. SIGNUP_ENABLED=False kill switch.
     monkeypatch.setattr(settings, "SIGNUP_ENABLED", False)
@@ -724,7 +724,7 @@ def test_rate_limits_lockout_daily_cap_and_signup_kill_switch(auth_env, monkeypa
 
     # Verify firstco so we can test login lockout and rate limits.
     verify_token = _extract_token_from_email(auth_email.get_outbox()[-1])
-    firstco = TestClient(app, base_url="http://firstco.example.com")
+    firstco = TestClient(app, base_url="https://firstco.example.com")
     assert firstco.post("/auth/verify-email", json={"token": verify_token}).status_code == 200
 
     # 3. Login lockout after consecutive failures.
@@ -788,7 +788,7 @@ def test_anti_enumeration_on_login_and_password_reset(auth_env):
     _signup_and_verify(app, slug="enumco", email="verified@enumco.test", password=password)
 
     # Also add an unverified user in the same tenant.
-    enumco = TestClient(app, base_url="http://enumco.example.com")
+    enumco = TestClient(app, base_url="https://enumco.example.com")
     unknown_login = enumco.post(
         "/auth/login",
         json={"email": "doesnotexist@enumco.test", "password": password},
@@ -819,7 +819,7 @@ def test_anti_enumeration_on_login_and_password_reset(auth_env):
 
 def test_reserved_slugs_and_weak_passwords_rejected(auth_env):
     app = auth_env
-    apex = TestClient(app, base_url="http://example.com")
+    apex = TestClient(app, base_url="https://example.com")
 
     assert len(RESERVED_SLUGS) == 18
     for slug in sorted(RESERVED_SLUGS):
@@ -867,7 +867,7 @@ def test_suspended_tenant_cannot_login_use_session_or_receive_webhooks(auth_env)
     )
     tenant_id = signup_data["tenant_id"]
 
-    client = TestClient(app, base_url="http://suspendco.example.com")
+    client = TestClient(app, base_url="https://suspendco.example.com")
     login_resp = client.post(
         "/auth/login",
         json={"email": "owner@suspendco.test", "password": password},
@@ -882,7 +882,7 @@ def test_suspended_tenant_cannot_login_use_session_or_receive_webhooks(auth_env)
     assert client.get("/auth/me").status_code == 403
 
     # Fresh login is rejected with 403 and issues no session cookie.
-    fresh = TestClient(app, base_url="http://suspendco.example.com")
+    fresh = TestClient(app, base_url="https://suspendco.example.com")
     suspended_login = fresh.post(
         "/auth/login",
         json={"email": "owner@suspendco.test", "password": password},
@@ -997,3 +997,80 @@ def test_audit_writer_strips_sensitive_keys(auth_env):
     assert row is not None
     parsed = json.loads(row["detail_json"])
     assert parsed == {"nested": {"ok": True}, "safe": "kept"}
+
+
+def test_malformed_origin_and_non_ascii_csrf_return_403(auth_env):
+    app = auth_env
+    password = "CsrfEdgePassword!2026"
+    _signup_and_verify(app, slug="csrfedge", email="owner@csrfedge.test", password=password)
+
+    client = TestClient(app, base_url="https://csrfedge.example.com")
+    login_resp = client.post(
+        "/auth/login",
+        json={"email": "owner@csrfedge.test", "password": password},
+    )
+    assert login_resp.status_code == 200
+    csrf_token = login_resp.json()["csrf_token"]
+
+    # Malformed Origin URL must return 403, not 500 ValueError.
+    bad_origin_resp = client.post(
+        "/auth/logout",
+        headers={
+            "Origin": "https://[bad",
+            "X-CSRF-Token": csrf_token,
+        },
+    )
+    assert bad_origin_resp.status_code == 403
+
+    # Non-ASCII CSRF token (raw latin-1 bytes decoded by Starlette) must return 403, not 500 TypeError.
+    from fastapi import HTTPException
+    from starlette.requests import Request as StarletteRequest
+    from auth.csrf import validate_csrf_token
+
+    fake_req = StarletteRequest(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/auth/logout",
+            "headers": [(b"x-csrf-token", b"\xc3\xa9invalid")],
+        }
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        validate_csrf_token(fake_req, csrf_token)
+    assert exc_info.value.status_code == 403
+
+
+def test_signup_email_failure_returns_recoverable_pending_response(auth_env, monkeypatch):
+    app = auth_env
+
+    async def fail_email(**kwargs):
+        raise auth_email.EmailDeliveryError("upstream down")
+
+    monkeypatch.setattr("api.auth.send_verification_email", fail_email)
+
+    apex = TestClient(app, base_url="https://example.com")
+    resp = apex.post(
+        "/auth/signup",
+        json={
+            "display_name": "Mail Fail Co",
+            "slug": "mailfail",
+            "email": "owner@mailfail.test",
+            "password": "RecoverablePassword!2026",
+        },
+    )
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["status"] == "pending_verification"
+    assert body["email_sent"] is False
+    assert "resend" in body["message"].lower()
+
+
+def test_turnstile_skips_in_local_demo_mode_but_enforces_in_production(auth_env, monkeypatch):
+    monkeypatch.setattr(settings, "DEMO_MODE", True)
+    monkeypatch.setattr(settings, "PRODUCTION_MODE", False)
+    monkeypatch.setattr(settings, "TURNSTILE_ENABLED", False)
+    monkeypatch.setattr(settings, "TURNSTILE_SECRET_KEY", "secret-key")
+    assert auth_turnstile.is_turnstile_required() is False
+
+    monkeypatch.setattr(settings, "PRODUCTION_MODE", True)
+    assert auth_turnstile.is_turnstile_required() is True

@@ -268,12 +268,15 @@ def set_session_cookie(
         if max_age_seconds is not None
         else max(1, int(settings.SESSION_TTL_HOURS)) * 3600
     )
+    secure = should_use_secure_cookie(request) or settings.SESSION_COOKIE_NAME.startswith(
+        "__Secure-"
+    )
     response.set_cookie(
         key=settings.SESSION_COOKIE_NAME,
         value=raw_token,
         max_age=max_age,
         httponly=True,
-        secure=should_use_secure_cookie(request),
+        secure=secure,
         samesite="lax",
         path="/",
     )
@@ -281,10 +284,13 @@ def set_session_cookie(
 
 def clear_session_cookie(response: Response, request: Request) -> None:
     """Clear the strictly host-only session cookie (never setting Domain=)."""
+    secure = should_use_secure_cookie(request) or settings.SESSION_COOKIE_NAME.startswith(
+        "__Secure-"
+    )
     response.delete_cookie(
         key=settings.SESSION_COOKIE_NAME,
         httponly=True,
-        secure=should_use_secure_cookie(request),
+        secure=secure,
         samesite="lax",
         path="/",
     )

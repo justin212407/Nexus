@@ -10,6 +10,7 @@ from api.history import router as history_router
 from api.internal import router as internal_router
 from api.onboarding import router as onboarding_router
 from api.stream import router as stream_router
+from api.tenant import router as tenant_router
 from api.webhook import router as webhook_router
 from config import settings
 from db.session import init_db
@@ -93,6 +94,7 @@ def create_app() -> FastAPI:
     app.include_router(admin_router)
     app.include_router(auth_router)
     app.include_router(onboarding_router)
+    app.include_router(tenant_router)
     app.include_router(webhook_router)
     app.include_router(history_router)
     app.include_router(stream_router)

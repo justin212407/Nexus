@@ -1,0 +1,17 @@
+# Local Docker Compose override for testing Caddy + API + built SPA over HTTP on localhost:8080.
+# Usage:
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.local.yml up --build
+
+services:
+  caddy:
+    ports: !override
+      - "127.0.0.1:8080:80"
+    volumes:
+      - ./deploy/Caddyfile.local:/etc/caddy/Caddyfile:ro
+
+  api:
+    environment:
+      DEMO_MODE: "true"
+      PRODUCTION_MODE: "false"
+      ALLOWED_HOSTS: "localhost,127.0.0.1,api"
+      TRUST_PROXY_HEADERS: "true"

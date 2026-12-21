@@ -1,0 +1,56 @@
+# Local HTTP Caddyfile for Docker Compose verification without public DNS/ACME.
+# Usage:
+#   docker compose -f docker-compose.yml -f deploy/docker-compose.local.yml up --build
+
+{
+	auto_https off
+}
+
+:80 {
+	request_body {
+		max_size 1MB
+	}
+
+	header {
+		-Server
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+	}
+
+	handle /internal* {
+		respond 404
+	}
+
+	handle /stream {
+		reverse_proxy api:8000 {
+			flush_interval -1
+		}
+	}
+
+	@compressible {
+		not path /stream
+	}
+	encode @compressible zstd gzip
+
+	@api {
+		path /health /ready /history /stats /webhook /webhook/* /tickets /tickets/* /demo /demo/* /auth /auth/* /tenant /tenant/* /onboarding /onboarding/* /admin /admin/* /api /api/*
+	}
+	handle @api {
+		reverse_proxy api:8000
+	}
+
+	@assets {
+		path /assets/*
+	}
+
+	handle {
+		root * /srv/frontend
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
+	}
+}

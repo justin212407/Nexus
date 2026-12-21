@@ -1,0 +1,121 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install locked dependencies
+        run: uv sync --frozen
+      - name: Run pytest
+        run: uv run pytest -q
+
+  frontend-tests:
+    name: Frontend tests and build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run frontend unit tests
+        run: NODE_ENV=test npm test -- --run
+      - name: Build production Vite bundle
+        run: npm run build
+
+  infra-validation:
+    name: Infra, Caddy, and backup validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check bash syntax
+        run: bash -n deploy/oracle/bootstrap.sh deploy/backup.sh deploy/disk-guard.sh
+      - name: Run shellcheck
+        run: shellcheck deploy/oracle/bootstrap.sh deploy/backup.sh deploy/disk-guard.sh
+      - name: Validate Docker Compose configuration
+        run: |
+          docker compose config --quiet
+          docker compose -f docker-compose.yml -f deploy/docker-compose.local.yml config --quiet
+      - name: Validate production and local Caddyfiles
+        run: |
+          docker run --rm \
+            -e ACME_EMAIL=ci@example.org \
+            -e CADDY_TLS_ASK_URL=http://api:8000/internal/caddy/allow \
+            -v "$PWD/Caddyfile:/etc/caddy/Caddyfile:ro" \
+            caddy:2.8-alpine caddy validate --config /etc/caddy/Caddyfile
+          docker run --rm \
+            -v "$PWD/deploy/Caddyfile.local:/etc/caddy/Caddyfile:ro" \
+            caddy:2.8-alpine caddy validate --config /etc/caddy/Caddyfile
+      - name: Run local encrypted backup and restore drill
+        run: |
+          tmp_root="$(mktemp -d)"
+          trap 'rm -rf "$tmp_root"' EXIT
+          mkdir -p "$tmp_root/control" "$tmp_root/tenants/acme" "$tmp_root/backups" "$tmp_root/restored"
+          openssl rand -base64 32 > "$tmp_root/backup.key"
+          chmod 0600 "$tmp_root/backup.key"
+          sqlite3 "$tmp_root/control/control.db" "PRAGMA journal_mode=WAL; CREATE TABLE tenants(slug TEXT); INSERT INTO tenants VALUES('acme');"
+          sqlite3 "$tmp_root/tenants/acme/nexus.db" "PRAGMA journal_mode=WAL; CREATE TABLE incidents(ticket_id TEXT); INSERT INTO incidents VALUES('t-1');"
+          CONTROL_DATA_DIR="$tmp_root/control" \
+          TENANTS_DATA_DIR="$tmp_root/tenants" \
+          BACKUP_LOCAL_DIR="$tmp_root/backups" \
+          BACKUP_KEY_FILE="$tmp_root/backup.key" \
+            bash deploy/backup.sh backup --local-only
+          archive="$(find "$tmp_root/backups/daily" -name '*.tar.gz.enc' | head -n 1)"
+          BACKUP_KEY_FILE="$tmp_root/backup.key" \
+            bash deploy/backup.sh restore "$archive" "$tmp_root/restored"
+          test "$(sqlite3 "$tmp_root/restored/tenants/acme/nexus.db" "SELECT ticket_id FROM incidents;")" = "t-1"
+
+  docker-smoke:
+    name: Docker Compose build and edge smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build production images (api, caddy, backup)
+        run: docker compose --profile backup build
+      - name: Start local edge stack and verify /health, /ready, SPA, and /internal block
+        run: |
+          docker compose -f docker-compose.yml -f deploy/docker-compose.local.yml up -d
+          trap 'docker compose -f docker-compose.yml -f deploy/docker-compose.local.yml down -v' EXIT
+          for attempt in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8080/health >/dev/null; then
+              break
+            fi
+            if [ "$attempt" -eq 20 ]; then
+              docker compose -f docker-compose.yml -f deploy/docker-compose.local.yml logs
+              exit 1
+            fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:8080/ready | grep -q '"status":"ready"'
+          curl -fsS http://127.0.0.1:8080/ | grep -qi '<!doctype html>'
+          status="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8080/internal/caddy/allow)"
+          test "$status" = "404"

@@ -1,0 +1,150 @@
+services:
+  caddy:
+    build:
+      context: .
+      dockerfile: deploy/caddy/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      ACME_EMAIL: "${ACME_EMAIL:-admin@example.com}"
+      BASE_DOMAIN: "${BASE_DOMAIN:-localhost}"
+      CADDY_TLS_ASK_URL: "${CADDY_TLS_ASK_URL:-http://api:8000/internal/caddy/allow}"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+      - "${NEXUS_LOGS_DATA:-nexus_logs}:/var/log/caddy"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:2019/config/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - nexus_internal
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: api
+    restart: unless-stopped
+    # Single uvicorn worker is required per ADR 0008 (in-process SSE and durable jobs).
+    command:
+      - uvicorn
+      - main:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
+      - --workers
+      - "1"
+      - --proxy-headers
+      - --forwarded-allow-ips
+      - "127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+    env_file:
+      - path: "${NEXUS_ENV_FILE:-.env}"
+        required: false
+    environment:
+      DATABASE_URL: "${DATABASE_URL:-sqlite:////data/control/nexus.db}"
+      CONTROL_DATABASE_URL: "${CONTROL_DATABASE_URL:-sqlite:////data/control/control.db}"
+      TENANTS_DATA_DIR: "${TENANTS_DATA_DIR:-/data/tenants}"
+      NEXUS_MASTER_KEY_FILE: "${NEXUS_MASTER_KEY_FILE:-/run/secrets/master.key}"
+      LOG_DIR: "${LOG_DIR:-/data/logs}"
+      TRUST_PROXY_HEADERS: "${TRUST_PROXY_HEADERS:-true}"
+    volumes:
+      - "${NEXUS_CONTROL_DATA:-nexus_control_data}:/data/control"
+      - "${NEXUS_TENANTS_DATA:-nexus_tenants_data}:/data/tenants"
+      - "${NEXUS_LOGS_DATA:-nexus_logs}:/data/logs"
+      - "${NEXUS_SECRETS_DIR:-nexus_secrets}:/run/secrets:ro"
+    expose:
+      - "8000"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - nexus_internal
+
+  # On-demand / scheduled encrypted SQLite backup service.
+  # Run manually or via systemd timer:
+  #   docker compose --profile backup run --rm backup
+  backup:
+    build:
+      context: .
+      dockerfile: deploy/backup/Dockerfile
+    profiles:
+      - backup
+    restart: "no"
+    env_file:
+      - path: "${NEXUS_ENV_FILE:-.env}"
+        required: false
+    environment:
+      CONTROL_DATA_DIR: /data/control
+      TENANTS_DATA_DIR: /data/tenants
+      BACKUP_LOCAL_DIR: /data/backups
+      BACKUP_KEY_FILE: "${BACKUP_KEY_FILE:-/run/secrets/backup.key}"
+      R2_ENDPOINT: "${R2_ENDPOINT:-}"
+      R2_BUCKET: "${R2_BUCKET:-}"
+      R2_ACCESS_KEY_ID: "${R2_ACCESS_KEY_ID:-}"
+      R2_SECRET_ACCESS_KEY: "${R2_SECRET_ACCESS_KEY:-}"
+      BACKUP_RETENTION_DAILY: "${BACKUP_RETENTION_DAILY:-7}"
+      BACKUP_RETENTION_WEEKLY: "${BACKUP_RETENTION_WEEKLY:-4}"
+      BACKUP_HEARTBEAT_URL: "${BACKUP_HEARTBEAT_URL:-}"
+    volumes:
+      # SQLite WAL `.backup` needs directory access to coordinate -shm/-wal locks
+      # even though it only reads database pages.
+      - "${NEXUS_CONTROL_DATA:-nexus_control_data}:/data/control"
+      - "${NEXUS_TENANTS_DATA:-nexus_tenants_data}:/data/tenants"
+      - "${NEXUS_BACKUPS_DATA:-nexus_backups}:/data/backups"
+      - "${NEXUS_SECRETS_DIR:-nexus_secrets}:/run/secrets:ro"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - nexus_internal
+
+volumes:
+  caddy_data:
+  caddy_config:
+  nexus_control_data:
+  nexus_tenants_data:
+  nexus_logs:
+  nexus_backups:
+  nexus_secrets:
+
+networks:
+  nexus_internal:
+    driver: bridge

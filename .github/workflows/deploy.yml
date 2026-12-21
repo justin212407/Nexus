@@ -1,0 +1,166 @@
+name: Deploy
+
+on:
+  # Deploy to Oracle Cloud strictly after CI succeeds on main.
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      skip_ready_check:
+        description: "Skip /ready check if pre-launch before readiness endpoint lands"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: production-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy to Oracle Cloud VM
+    runs-on: ubuntu-latest
+    environment: production
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_branch == 'main')
+    steps:
+      # SAFETY GUARD:
+      # Do NOT configure production DEPLOY_* secrets until authentication (#40),
+      # tenant isolation (#34, #39), and per-tenant secrets (#41) are merged.
+      - name: Check deployment secrets
+        id: guard
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          if [ -z "${DEPLOY_HOST:-}" ] || [ -z "${DEPLOY_USER:-}" ] || [ -z "${DEPLOY_SSH_KEY:-}" ]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "::error::DEPLOY_HOST, DEPLOY_USER, and DEPLOY_SSH_KEY secrets must be configured in the production environment."
+              exit 1
+            fi
+            echo "Deploy secrets are not configured yet; skipping automatic deployment."
+            echo "Reminder: do not enable public deploy secrets until issues #34, #39, and #40 land."
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "configured=true" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy over SSH and verify health
+        if: steps.guard.outputs.configured == 'true'
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_SSH_KNOWN_HOSTS: ${{ secrets.DEPLOY_SSH_KNOWN_HOSTS }}
+          DEPLOY_APP_DIR: ${{ secrets.DEPLOY_APP_DIR }}
+          DEPLOY_HEALTH_HOST: ${{ secrets.DEPLOY_HEALTH_HOST }}
+          SKIP_READY_CHECK: ${{ inputs.skip_ready_check || 'false' }}
+        run: |
+          set -euo pipefail
+          install -d -m 0700 "$HOME/.ssh"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$HOME/.ssh/deploy_key"
+          chmod 0600 "$HOME/.ssh/deploy_key"
+          trap 'rm -f "$HOME/.ssh/deploy_key"' EXIT
+
+          port="${DEPLOY_PORT:-22}"
+          ssh_opts=(-i "$HOME/.ssh/deploy_key" -p "$port" -o BatchMode=yes -o ConnectTimeout=15)
+          if [ -n "${DEPLOY_SSH_KNOWN_HOSTS:-}" ]; then
+            printf '%s\n' "$DEPLOY_SSH_KNOWN_HOSTS" > "$HOME/.ssh/known_hosts"
+            chmod 0644 "$HOME/.ssh/known_hosts"
+            ssh_opts+=(-o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$HOME/.ssh/known_hosts")
+          else
+            echo "::warning::DEPLOY_SSH_KNOWN_HOSTS is not set; using StrictHostKeyChecking=accept-new."
+            ssh_opts+=(-o StrictHostKeyChecking=accept-new)
+          fi
+
+          app_dir="${DEPLOY_APP_DIR:-/opt/nexus}"
+          health_host="${DEPLOY_HEALTH_HOST:-}"
+
+          ssh "${ssh_opts[@]}" "${DEPLOY_USER}@${DEPLOY_HOST}" \
+            "APP_DIR='${app_dir}' HEALTH_HOST='${health_host}' SKIP_READY='${SKIP_READY_CHECK}' bash -s" <<'REMOTE'
+          set -euo pipefail
+
+          cd "$APP_DIR"
+          git fetch origin main
+          git checkout main
+          git pull --ff-only origin main
+
+          # Build updated API, Caddy (+ Vite SPA), and backup images.
+          docker compose build
+
+          # Run idempotent database migrations if the migration CLI is present.
+          if docker compose run --rm --no-deps api python -c "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('db.migrations') else 1)"; then
+            echo "Running idempotent database migrations..."
+            docker compose run --rm --no-deps api python -m db.migrations
+          else
+            echo "db.migrations module not present yet; skipping explicit migration step."
+          fi
+
+          # Restart services cleanly with single uvicorn worker.
+          docker compose up -d --remove-orphans
+
+          # Wait for internal API /health and /ready checks.
+          echo "Verifying API liveness (/health)..."
+          for attempt in $(seq 1 20); do
+            if docker compose exec -T api python -c "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3); assert r.status == 200"; then
+              echo "Internal /health OK"
+              break
+            fi
+            if [ "$attempt" -eq 20 ]; then
+              echo "ERROR: Internal /health check failed after 20 attempts" >&2
+              docker compose logs --tail=50 api
+              exit 1
+            fi
+            sleep 3
+          done
+
+          if [ "${SKIP_READY:-false}" != "true" ]; then
+            echo "Verifying API readiness (/ready)..."
+            for attempt in $(seq 1 15); do
+              if docker compose exec -T api python -c "import urllib.request; r = urllib.request.urlopen('http://127.0.0.1:8000/ready', timeout=3); assert r.status == 200"; then
+                echo "Internal /ready OK"
+                break
+              fi
+              if [ "$attempt" -eq 15 ]; then
+                echo "ERROR: Internal /ready check failed after 15 attempts" >&2
+                docker compose logs --tail=50 api
+                exit 1
+              fi
+              sleep 3
+            done
+          fi
+
+          # Verify external HTTPS edge if DEPLOY_HEALTH_HOST is configured.
+          if [ -n "${HEALTH_HOST:-}" ]; then
+            echo "Verifying public HTTPS edge on https://${HEALTH_HOST}/health ..."
+            for attempt in $(seq 1 15); do
+              if curl -fsS --max-time 10 "https://${HEALTH_HOST}/health" >/dev/null; then
+                echo "Public HTTPS /health OK"
+                break
+              fi
+              if [ "$attempt" -eq 15 ]; then
+                echo "ERROR: Public HTTPS /health check failed for ${HEALTH_HOST}" >&2
+                docker compose logs --tail=50 caddy
+                exit 1
+              fi
+              sleep 4
+            done
+
+            if [ "${SKIP_READY:-false}" != "true" ]; then
+              curl -fsS --max-time 10 "https://${HEALTH_HOST}/ready" >/dev/null
+              echo "Public HTTPS /ready OK"
+            fi
+          fi
+
+          # Reclaim space from replaced container layers.
+          docker image prune -f
+          echo "Deployment succeeded."
+          REMOTE

@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     TENANTS_DATA_DIR: str = "data/tenants"
     DEFAULT_TENANT_SLUG: str = "default"
 
+    # -- Tenant secrets --
+    NEXUS_MASTER_KEY_FILE: str = "/etc/nexus/secrets/master.key"
+    ENFORCE_KEY_FILE_PERMISSIONS: bool = False
+
     # -- Production / deployment --
     # Base domain for tenant subdomains, for example example.com.
     BASE_DOMAIN: str = ""

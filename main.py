@@ -6,6 +6,7 @@ from api.actions import router as actions_router
 from api.auth import router as auth_router
 from api.demo import router as demo_router
 from api.history import router as history_router
+from api.onboarding import router as onboarding_router
 from api.stream import router as stream_router
 from api.webhook import router as webhook_router
 from config import settings
@@ -73,7 +74,7 @@ def create_app() -> FastAPI:
             CORSMiddleware,
             allow_origins=origins,
             allow_credentials=True,
-            allow_methods=["GET", "POST", "OPTIONS"],
+            allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
             allow_headers=[
                 "Content-Type",
                 "X-CSRF-Token",
@@ -87,6 +88,7 @@ def create_app() -> FastAPI:
     app.add_middleware(SecurityHeadersMiddleware)
 
     app.include_router(auth_router)
+    app.include_router(onboarding_router)
     app.include_router(webhook_router)
     app.include_router(history_router)
     app.include_router(stream_router)

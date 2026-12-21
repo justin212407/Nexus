@@ -64,6 +64,23 @@ class Settings(BaseSettings):
     # Set true only when Caddy or another trusted proxy sets X-Forwarded-For.
     TRUST_PROXY_HEADERS: bool = False
 
+    # -- Auth & self-serve signup --
+    SIGNUP_ENABLED: bool = True
+    SESSION_TTL_HOURS: int = 168
+    SESSION_COOKIE_NAME: str = "__Secure-nexus_session"
+    EMAIL_PROVIDER: str = "none"
+    EMAIL_FROM: str = "noreply@localhost"
+    BREVO_API_KEY: str = ""
+    RESEND_API_KEY: str = ""
+    TURNSTILE_ENABLED: bool = False
+    TURNSTILE_SECRET_KEY: str = ""
+    TURNSTILE_SITE_KEY: str = ""
+    DAILY_TENANT_SIGNUP_CAP: int = 25
+    AUTH_RATE_LIMIT_PER_MINUTE: int = 20
+    LOGIN_LOCKOUT_THRESHOLD: int = 5
+    LOGIN_LOCKOUT_MINUTES: int = 15
+    APP_PUBLIC_SCHEME: str = "https"
+
     class Config:
         env_file = ".env"
 

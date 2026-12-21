@@ -4,7 +4,7 @@ from types import SimpleNamespace
 from typing import cast
 
 import agents.synthesis_agent as synthesis_agent
-from pipeline.state import NexusState
+from pipeline.state import NexusState, TenantConfig
 from config import settings
 
 
@@ -58,6 +58,12 @@ def sample_state(mock_ticket):
         "pattern_match": {"root_cause": "known_bug", "count": 2},
         "brief": None,
         "dispatched": False,
+        "tenant_config": TenantConfig(
+            tenant_id="ten_test",
+            llm_provider="anthropic",
+            llm_model="claude-sonnet-4-20250514",
+            llm_api_key="sk-ant-test-key-0001",
+        ),
     })
 
 
@@ -84,7 +90,13 @@ def test_synthesis_builds_prompt_and_validates(monkeypatch, mock_ticket, disable
         prompts.append(kwargs["messages"][0]["content"])
         return make_response(json.dumps(valid_payload))
 
-    monkeypatch.setattr(synthesis_agent.client.messages, "create", fake_create)
+    monkeypatch.setattr(
+        synthesis_agent,
+        "create_llm_client",
+        lambda tenant_config, **kwargs: SimpleNamespace(
+            messages=SimpleNamespace(create=fake_create)
+        ),
+    )
     monkeypatch.setattr(
         synthesis_agent.db_ops,
         "save_brief",
@@ -115,6 +127,8 @@ def test_synthesis_retries_after_json_failure(monkeypatch, mock_ticket, disable_
         "severity": "high",
         "affected_service": "PaymentService",
         "affected_users": 847,
+        "summary": "Deploy introduced a payment bug.",
+        "signals_used": ["sentry", "slack", "deploy"],
         "causal_chain": ["2025-05-10T14:18:00 deploy"],
         "engineer_summary": "Deploy introduced a payment bug.",
         "draft_customer_response": "We found the issue.",
@@ -131,7 +145,13 @@ def test_synthesis_retries_after_json_failure(monkeypatch, mock_ticket, disable_
         calls.append(kwargs["messages"][0]["content"])
         return responses.pop(0)
 
-    monkeypatch.setattr(synthesis_agent.client.messages, "create", fake_create)
+    monkeypatch.setattr(
+        synthesis_agent,
+        "create_llm_client",
+        lambda tenant_config, **kwargs: SimpleNamespace(
+            messages=SimpleNamespace(create=fake_create)
+        ),
+    )
     monkeypatch.setattr(
         synthesis_agent.db_ops,
         "save_brief",

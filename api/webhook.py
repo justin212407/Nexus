@@ -12,9 +12,17 @@ from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from api.stream import broadcast
 from config import settings
 from db import ops as db_ops
+from integrations.providers import (
+    TenantProviderError,
+    check_tenant_sources_health,
+    load_tenant_config,
+)
 from models.ticket import TicketContext
 from pipeline.graph import nexus_graph
+from pipeline.state import TenantConfig
 from tenants.context import get_current_tenant, tenant_context
+from tenants.errors import TenantError
+from tenants.secrets import redact_secret_value
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -66,71 +74,54 @@ def verify_hmac(body: bytes, signature: str) -> bool:
     )
 
 
-def check_coral_sources_health() -> dict:
-    """Check availability of Coral sources.
-    
+def check_coral_sources_health(tenant_config: TenantConfig | None = None) -> dict:
+    """Check availability of configured signal sources.
+
     Returns:
         {
-            "available_sources": ["sentry", "slack", ...],
+            "available_sources": ["intercom", "sentry", "github"],
             "count": int,
-            "healthy": bool  # True if >= 3 sources available
+            "healthy": bool
         }
-    
-    In DEMO_MODE, returns mocked health (all sources available).
-    In live mode, test each source with a minimal query.
+
+    In DEMO_MODE, returns mocked health for all 4 demo fixture sources.
+    In live mode, reports only real configured direct-adapter sources
+    (intercom, sentry, github) without claiming Slack or Linear.
     """
-    # In demo mode, assume all sources are available (don't call real Coral)
+    # In demo mode, assume all demo fixture sources are available
     if settings.DEMO_MODE:
         return {
             "available_sources": ["sentry", "slack", "github", "linear"],
             "count": 4,
             "healthy": True,
         }
-    
-    # In live mode, test each source with a minimal query
-    # Only import coral_query if we're actually in live mode
-    try:
-        from coral.client import coral_query
-    except ImportError:
-        logger.warning("Could not import coral_query; assuming sources unavailable")
-        return {
-            "available_sources": [],
-            "count": 0,
-            "healthy": False,
-        }
-    
-    sources_to_check = {
-        "sentry": "SELECT 1 FROM sentry.issues LIMIT 1",
-        "slack": "SELECT 1 FROM slack.messages LIMIT 1",
-        "github": "SELECT 1 FROM github.deployments LIMIT 1",
-        "linear": "SELECT 1 FROM linear.issues LIMIT 1",
-    }
-    
-    available = []
-    
-    for source_name, query in sources_to_check.items():
-        try:
-            result = coral_query(query, {})
-            # Distinguish timeout (raising error) from empty valid result
-            # If we get here with a non-empty list, source is available
-            available.append(source_name)
-            logger.info(f"Source {source_name} available ✓")
-        except Exception as e:
-            logger.warning(f"Source {source_name} unavailable: {str(e)}")
-    
-    count = len(available)
-    healthy = count >= 3
-    
+
+    resolved_config = tenant_config
+    if resolved_config is None:
+        current_tenant = get_current_tenant()
+        if current_tenant is not None and current_tenant.tenant_id:
+            try:
+                resolved_config = load_tenant_config(current_tenant.tenant_id)
+            except (TenantProviderError, TenantError) as exc:
+                logger.warning(
+                    "Unable to load tenant config during source health check tenant_id=%s: %s",
+                    current_tenant.tenant_id,
+                    str(exc),
+                )
+                return {
+                    "available_sources": [],
+                    "count": 0,
+                    "healthy": False,
+                }
+
+    health = check_tenant_sources_health(resolved_config)
     logger.info(
-        f"Coral sources health: {count}/4 available, "
-        f"{'healthy' if healthy else 'degraded'}"
+        "Live tenant sources health: %s/3 available (%s), %s",
+        health["count"],
+        ",".join(health["available_sources"]) or "none",
+        "healthy" if health["healthy"] else "degraded",
     )
-    
-    return {
-        "available_sources": available,
-        "count": count,
-        "healthy": healthy,
-    }
+    return health
 
 
 async def _emit_sse(event: dict, tenant_id: str | None) -> None:
@@ -151,6 +142,7 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
     """
     run_key = _active_run_key(ticket.ticket_id, tenant_id=tenant_id)
     ctx_manager = tenant_context(tenant_id) if tenant_id else nullcontext()
+    tenant_config: TenantConfig | None = None
 
     try:
         with ctx_manager:
@@ -165,8 +157,18 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
                     "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
                 }, tenant_id)
 
+                if not settings.DEMO_MODE:
+                    resolved_tenant_id = tenant_id
+                    if resolved_tenant_id is None:
+                        active_tenant = get_current_tenant()
+                        resolved_tenant_id = (
+                            active_tenant.tenant_id if active_tenant is not None else None
+                        )
+                    if resolved_tenant_id:
+                        tenant_config = load_tenant_config(resolved_tenant_id)
+
                 # CHECK SOURCES HEALTH
-                health = check_coral_sources_health()
+                health = check_coral_sources_health(tenant_config=tenant_config)
                 await _emit_sse({
                     "event": "sources_checked",
                     "ticket_id": ticket.ticket_id,
@@ -176,9 +178,11 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
                 }, tenant_id)
 
                 # Run graph
-                final_state = await nexus_graph.ainvoke({
-                    "ticket": ticket
-                })
+                invoke_payload: dict = {"ticket": ticket}
+                if tenant_config is not None:
+                    invoke_payload["tenant_config"] = tenant_config
+
+                final_state = await nexus_graph.ainvoke(invoke_payload)
 
                 await _emit_sse({
                     "event": "coral_done",
@@ -220,11 +224,20 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
 
             except Exception as e:
                 # ERROR EVENT
-                logger.error(f"Pipeline failed for ticket {ticket.ticket_id}: {str(e)}", exc_info=True)
+                safe_error = redact_secret_value(
+                    str(e),
+                    *(tenant_config.secret_values() if tenant_config else ()),
+                )
+                logger.error(
+                    "Pipeline failed for ticket %s: %s",
+                    ticket.ticket_id,
+                    safe_error,
+                    exc_info=True,
+                )
                 await _emit_sse({
                     "event": "error",
                     "ticket_id": ticket.ticket_id,
-                    "message": str(e),
+                    "message": safe_error,
                 }, tenant_id)
 
     finally:

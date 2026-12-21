@@ -6,6 +6,8 @@ from models.brief import TechnicalBrief
 from models.signals import SentrySignal, SlackSignal, DeploySignal, LinearSignal
 from main import app
 from config import settings
+from tenants.context import TenantContext, reset_current_tenant, set_current_tenant
+from tenants.service import ensure_default_tenant, tenant_db_path
 
 # Ensure tests run in DEMO_MODE by default
 # This prevents tests from trying to call real Coral CLI
@@ -13,13 +15,33 @@ pytest_plugins = []
 
 
 @pytest.fixture(autouse=True)
-def ensure_demo_mode(monkeypatch):
-    """Ensure DEMO_MODE and local-only bypass are enabled for all tests."""
+def ensure_demo_mode(monkeypatch, tmp_path):
+    """Ensure DEMO_MODE, local-only bypass, and a default tenant DB for existing tests."""
     monkeypatch.setattr(settings, "DEMO_MODE", True)
     monkeypatch.setattr(settings, "LOCAL_DEV_BYPASS", True)
     monkeypatch.setattr(settings, "BASE_DOMAIN", "")
     monkeypatch.setattr(settings, "PRODUCTION_MODE", False)
     monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", False)
+    monkeypatch.setattr(
+        settings,
+        "CONTROL_DATABASE_URL",
+        f"sqlite:///{tmp_path}/control.db",
+    )
+    monkeypatch.setattr(settings, "TENANTS_DATA_DIR", str(tmp_path / "tenants"))
+
+    default_tenant = ensure_default_tenant()
+    token = set_current_tenant(
+        TenantContext(
+            tenant_id=default_tenant.id,
+            slug=default_tenant.slug,
+            status=default_tenant.status,
+            db_path=tenant_db_path(default_tenant.id),
+        )
+    )
+    try:
+        yield
+    finally:
+        reset_current_tenant(token)
 
 
 @pytest.fixture

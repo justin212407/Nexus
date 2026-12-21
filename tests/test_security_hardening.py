@@ -14,12 +14,19 @@ from security import health as readiness
 from security.hosts import is_host_allowed
 from security.logging import JsonFormatter, redact_text
 from security.middleware import MaxBodySizeMiddleware
+from tenants.service import create_tenant
 
 FIXTURES = Path(__file__).resolve().parents[1] / "mock_data"
 
 
 def configure(monkeypatch, tmp_path, **overrides):
     monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path}/nexus.db")
+    monkeypatch.setattr(
+        settings,
+        "CONTROL_DATABASE_URL",
+        f"sqlite:///{tmp_path}/control.db",
+    )
+    monkeypatch.setattr(settings, "TENANTS_DATA_DIR", str(tmp_path / "tenants"))
     monkeypatch.setattr(settings, "ALLOWED_HOSTS", "testserver")
     for name, value in overrides.items():
         monkeypatch.setattr(settings, name, value)
@@ -268,9 +275,11 @@ def test_rate_limit_is_aggregate_across_hostnames(monkeypatch, tmp_path):
         BASE_DOMAIN="example.com",
         ALLOWED_HOSTS="example.com,*.example.com,testserver",
     )
+    create_tenant("alpha", "Alpha")
+    create_tenant("beta", "Beta")
     app = create_app()
-    first_host = TestClient(app, base_url="http://a.example.com")
-    second_host = TestClient(app, base_url="http://b.example.com")
+    first_host = TestClient(app, base_url="http://alpha.example.com")
+    second_host = TestClient(app, base_url="http://beta.example.com")
 
     assert first_host.get("/history").status_code == 200
     assert second_host.get("/history").status_code == 429
@@ -317,7 +326,11 @@ def test_ready_returns_503_when_disk_check_fails(monkeypatch, tmp_path):
 
 
 def test_ready_fails_when_database_is_missing(monkeypatch, tmp_path):
-    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path}/missing.db")
+    monkeypatch.setattr(
+        settings,
+        "CONTROL_DATABASE_URL",
+        f"sqlite:///{tmp_path}/missing.db",
+    )
 
     response = TestClient(create_app()).get("/ready")
 
@@ -328,7 +341,7 @@ def test_ready_fails_when_database_is_missing(monkeypatch, tmp_path):
 def test_ready_fails_when_schema_is_missing(monkeypatch, tmp_path):
     empty_db = tmp_path / "empty.db"
     sqlite3.connect(empty_db).close()
-    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{empty_db}")
+    monkeypatch.setattr(settings, "CONTROL_DATABASE_URL", f"sqlite:///{empty_db}")
 
     response = TestClient(create_app()).get("/ready")
 

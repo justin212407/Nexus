@@ -13,6 +13,8 @@ os.environ.setdefault("DEMO_MODE", "true")
 from pipeline.graph import build_graph
 from models.ticket import TicketContext
 from db.session import init_db
+from tenants.context import tenant_context
+from tenants.service import ensure_default_tenant
 
 SCENARIOS = [
     ("Scenario A — Checkout Bug", "ticket_checkout_dry", "urgent", "known_bug", 85),
@@ -57,12 +59,14 @@ def run_once(g, run_number):
 
 def main():
     init_db()
+    default_tenant = ensure_default_tenant()
     g = build_graph()
     all_results = []
 
-    for i in range(1, 4):
-        run_results = run_once(g, i)
-        all_results.extend(run_results)
+    with tenant_context(default_tenant.id):
+        for i in range(1, 4):
+            run_results = run_once(g, i)
+            all_results.extend(run_results)
 
     print(f"\n{'='*50}")
     print("DRY RUN SUMMARY")

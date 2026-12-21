@@ -14,6 +14,8 @@ os.environ.setdefault("DEMO_MODE", "true")
 from pipeline.graph import nexus_graph
 from models.ticket import TicketContext
 from db.session import init_db
+from tenants.context import tenant_context
+from tenants.service import ensure_default_tenant
 
 def run_scenario(g, label, ticket_id, email, body, priority, expect_root_cause, expect_min_confidence):
     print(f"\n=== {label} ===")
@@ -48,26 +50,28 @@ def run_scenario(g, label, ticket_id, email, body, priority, expect_root_cause, 
 
 def main():
     init_db()
+    default_tenant = ensure_default_tenant()
     g = nexus_graph
     all_checks = []
 
-    all_checks += run_scenario(g,
-        "Scenario A — Checkout Bug (known_bug)",
-        "ticket_checkout_smoke", "smoke@example.com",
-        "Checkout is completely broken, no payments going through",
-        "urgent", "known_bug", 85)
+    with tenant_context(default_tenant.id):
+        all_checks += run_scenario(g,
+            "Scenario A - Checkout Bug (known_bug)",
+            "ticket_checkout_smoke", "smoke@example.com",
+            "Checkout is completely broken, no payments going through",
+            "urgent", "known_bug", 85)
 
-    all_checks += run_scenario(g,
-        "Scenario B — False Alarm (user_error)",
-        "ticket_false_smoke", "confused@example.com",
-        "Cannot log in, think I forgot my password",
-        "normal", "user_error", 88)
+        all_checks += run_scenario(g,
+            "Scenario B - False Alarm (user_error)",
+            "ticket_false_smoke", "confused@example.com",
+            "Cannot log in, think I forgot my password",
+            "normal", "user_error", 88)
 
-    all_checks += run_scenario(g,
-        "Scenario C — Stripe Outage (external_dependency)",
-        "ticket_stripe_smoke", "enterprise@example.com",
-        "All payments failing, Stripe returning 503",
-        "urgent", "external_dependency", 85)
+        all_checks += run_scenario(g,
+            "Scenario C - Stripe Outage (external_dependency)",
+            "ticket_stripe_smoke", "enterprise@example.com",
+            "All payments failing, Stripe returning 503",
+            "urgent", "external_dependency", 85)
 
     print()
     passed = sum(all_checks)

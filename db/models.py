@@ -1,6 +1,7 @@
-# SQLite schema for NEXUS incident storage.
-# UNIQUE on ticket_id is the deduplication guard.
-# Three indexes cover the three analytics query patterns.
+"""Schema constants for NEXUS control and tenant SQLite databases."""
+
+# Legacy inline SQL constants retained for compatibility with direct imports.
+# Authoritative DDL lives in migrations/control/*.sql and migrations/tenant/*.sql.
 
 CREATE_INCIDENTS_TABLE = """
 CREATE TABLE IF NOT EXISTS incidents (
@@ -25,3 +26,26 @@ CREATE_INDEXES = [
     "CREATE INDEX IF NOT EXISTS idx_incidents_service  ON incidents(affected_service)",
     "CREATE INDEX IF NOT EXISTS idx_incidents_cause    ON incidents(root_cause)",
 ]
+
+CONTROL_REQUIRED_TABLES: frozenset[str] = frozenset(
+    {
+        "schema_migrations",
+        "tenants",
+        "users",
+        "sessions",
+        "email_tokens",
+        "tenant_secrets",
+        "jobs",
+        "audit_log",
+        "platform_admins",
+    }
+)
+
+TENANT_REQUIRED_TABLES: frozenset[str] = frozenset(
+    {
+        "schema_migrations",
+        "incidents",
+        "ticket_reviews",
+        "review_actions",
+    }
+)

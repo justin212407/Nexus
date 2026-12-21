@@ -43,7 +43,8 @@ def test_production_rejects_demo_bypass_even_with_local_flag(monkeypatch, tmp_pa
         DEMO_MODE=True,
         INTERCOM_WEBHOOK_SECRET="production-secret",
     )
-    client = TestClient(create_app())
+    create_tenant("acme", "Acme")
+    client = TestClient(create_app(), base_url="https://acme.example.com")
     body = (FIXTURES / "ticket_checkout.json").read_text()
 
     response = client.post(
@@ -118,7 +119,8 @@ def test_production_rejects_demo_secret(monkeypatch, tmp_path):
         DEMO_MODE=False,
         INTERCOM_WEBHOOK_SECRET="demo_secret",
     )
-    client = TestClient(create_app())
+    create_tenant("acme", "Acme")
+    client = TestClient(create_app(), base_url="https://acme.example.com")
     body = (FIXTURES / "ticket_checkout.json").read_text()
 
     response = client.post(
@@ -281,7 +283,7 @@ def test_rate_limit_is_aggregate_across_hostnames(monkeypatch, tmp_path):
     first_host = TestClient(app, base_url="http://alpha.example.com")
     second_host = TestClient(app, base_url="http://beta.example.com")
 
-    assert first_host.get("/history").status_code == 200
+    assert first_host.get("/history").status_code == 401
     assert second_host.get("/history").status_code == 429
 
 

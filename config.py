@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     SIGNUP_ENABLED: bool = True
     SESSION_TTL_HOURS: int = 168
     SESSION_COOKIE_NAME: str = "__Secure-nexus_session"
+    ADMIN_SESSION_COOKIE_NAME: str = "__Secure-nexus_admin_session"
+    ADMIN_SUBDOMAIN: str = "admin"
     EMAIL_PROVIDER: str = "none"
     EMAIL_FROM: str = "noreply@localhost"
     BREVO_API_KEY: str = ""

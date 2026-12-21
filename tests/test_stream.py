@@ -2,6 +2,7 @@ import asyncio
 import json
 import pytest
 from api import stream
+from tenants.context import get_current_tenant
 
 @pytest.mark.asyncio
 async def test_broadcast_reaches_every_subscriber_and_cleans_up():
@@ -9,10 +10,11 @@ async def test_broadcast_reaches_every_subscriber_and_cleans_up():
     assert await first.__anext__() == ': connected\n\n'
     assert await second.__anext__() == ': connected\n\n'
     event = {'event': 'completed', 'ticket_id': 'example', 'brief': {'ok': True}}
+    expected = {**event, 'tenant_id': get_current_tenant().tenant_id}
     await stream.broadcast(event)
     for generator in (first, second):
         message = await asyncio.wait_for(generator.__anext__(), timeout=1)
-        assert json.loads(message.removeprefix('data: ').strip()) == event
+        assert json.loads(message.removeprefix('data: ').strip()) == expected
         await generator.aclose()
     assert not stream._subscribers
 

@@ -2,9 +2,11 @@
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
+from api.history import require_dashboard_csrf, require_dashboard_session
+from auth.sessions import AuthenticatedSession
 from config import settings
 from db.session import get_session
 
@@ -18,7 +20,9 @@ class ApprovedAction(BaseModel):
 
 
 @router.get("/config")
-def review_config():
+def review_config(
+    _session: AuthenticatedSession | None = Depends(require_dashboard_session),
+):
     return {
         "mode": "demo" if settings.DEMO_MODE else "live",
         "simulated_actions": settings.DEMO_MODE,
@@ -28,7 +32,12 @@ def review_config():
 
 
 @router.post("/{ticket_id}/{action}")
-def review_action(ticket_id: str, action: Literal["reply", "escalate", "resolve"], payload: ApprovedAction):
+def review_action(
+    ticket_id: str,
+    action: Literal["reply", "escalate", "resolve"],
+    payload: ApprovedAction,
+    _session: AuthenticatedSession | None = Depends(require_dashboard_csrf),
+):
     if not settings.DEMO_MODE:
         raise HTTPException(409, "Live delivery is not available in this iteration.")
     with get_session() as db:

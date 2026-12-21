@@ -3,9 +3,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from api.actions import router as actions_router
+from api.admin import router as admin_router
 from api.auth import router as auth_router
 from api.demo import router as demo_router
 from api.history import router as history_router
+from api.internal import router as internal_router
 from api.onboarding import router as onboarding_router
 from api.stream import router as stream_router
 from api.webhook import router as webhook_router
@@ -87,6 +89,8 @@ def create_app() -> FastAPI:
     # Added last so it wraps every early-return middleware and response.
     app.add_middleware(SecurityHeadersMiddleware)
 
+    app.include_router(internal_router)
+    app.include_router(admin_router)
     app.include_router(auth_router)
     app.include_router(onboarding_router)
     app.include_router(webhook_router)

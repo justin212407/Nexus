@@ -165,11 +165,14 @@ def test_control_and_tenant_migrations_are_idempotent_and_report_versions(tmp_pa
     first = migrate_control_db(fresh_control)
     second = migrate_control_db(fresh_control)
 
-    assert first.applied == ("0001_initial",)
-    assert first.current_version == "0001_initial"
+    assert first.applied == ("0001_initial", "0002_admin_sessions")
+    assert first.current_version == "0002_admin_sessions"
     assert second.applied == ()
-    assert second.current_version == "0001_initial"
-    assert get_applied_migrations(fresh_control) == ["0001_initial"]
+    assert second.current_version == "0002_admin_sessions"
+    assert get_applied_migrations(fresh_control) == [
+        "0001_initial",
+        "0002_admin_sessions",
+    ]
 
     fresh_tenant = tmp_path / "fresh_tenant.db"
     t_first = migrate_tenant_db(fresh_tenant, tenant_id="ten_demo")
@@ -260,7 +263,7 @@ def test_migrations_cli_runs_and_reports_versions(capsys):
     output = json.loads(capsys.readouterr().out)
 
     assert exit_code == 0
-    assert output["control"]["current_version"] == "0001_initial"
+    assert output["control"]["current_version"] == "0002_admin_sessions"
     assert output["tenants"][tenant_a.id]["current_version"] == "0001_initial"
 
 
@@ -561,10 +564,36 @@ def test_host_middleware_routes_by_subdomain_and_verified_custom_domain_and_rese
         "ALLOWED_HOSTS",
         "example.com,*.example.com,support.acme.io,unverified.globex.io",
     )
+    from auth.passwords import hash_password
+    from auth.sessions import create_session, format_utc, utc_now
+
+    now_str = format_utc(utc_now())
+    pw_hash = hash_password("StrongTenantPassword!2026")
+    with get_control_session(immediate=True) as conn:
+        conn.execute(
+            """INSERT INTO users
+               (id, tenant_id, email, password_hash, role, email_verified_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'owner', ?, ?, ?)""",
+            ("usr_acme_1", tenant_a.id, "owner@acme.io", pw_hash, now_str, now_str, now_str),
+        )
+        conn.execute(
+            """INSERT INTO users
+               (id, tenant_id, email, password_hash, role, email_verified_at, created_at, updated_at)
+               VALUES (?, ?, ?, ?, 'owner', ?, ?, ?)""",
+            ("usr_globex_1", tenant_b.id, "owner@globex.io", pw_hash, now_str, now_str, now_str),
+        )
+    session_a = create_session(tenant_a.id, "usr_acme_1")
+    session_b = create_session(tenant_b.id, "usr_globex_1")
+
     app = create_app()
 
+    # Unauthenticated multi-tenant request -> 401
+    unauth_acme = TestClient(app, base_url="https://acme.example.com:8443")
+    assert unauth_acme.get("/history").status_code == 401
+
     # Subdomain with port stripped -> Tenant A
-    acme_client = TestClient(app, base_url="http://acme.example.com:8443")
+    acme_client = TestClient(app, base_url="https://acme.example.com:8443")
+    acme_client.cookies.set(settings.SESSION_COOKIE_NAME, session_a.raw_token)
     res_a = acme_client.get("/history")
     assert res_a.status_code == 200
     assert len(res_a.json()) == 1
@@ -572,7 +601,8 @@ def test_host_middleware_routes_by_subdomain_and_verified_custom_domain_and_rese
     assert get_current_tenant() is None
 
     # Subdomain -> Tenant B
-    globex_client = TestClient(app, base_url="http://globex.example.com")
+    globex_client = TestClient(app, base_url="https://globex.example.com")
+    globex_client.cookies.set(settings.SESSION_COOKIE_NAME, session_b.raw_token)
     res_b = globex_client.get("/history")
     assert res_b.status_code == 200
     assert len(res_b.json()) == 1
@@ -580,24 +610,25 @@ def test_host_middleware_routes_by_subdomain_and_verified_custom_domain_and_rese
     assert get_current_tenant() is None
 
     # Verified custom domain -> Tenant A
-    custom_client = TestClient(app, base_url="http://support.acme.io:443")
+    custom_client = TestClient(app, base_url="https://support.acme.io:443")
+    custom_client.cookies.set(settings.SESSION_COOKIE_NAME, session_a.raw_token)
     res_custom = custom_client.get("/history")
     assert res_custom.status_code == 200
     assert res_custom.json()[0]["affected_service"] == "AcmeService"
     assert get_current_tenant() is None
 
     # Unverified custom domain -> rejected (404)
-    unverified_client = TestClient(app, base_url="http://unverified.globex.io")
+    unverified_client = TestClient(app, base_url="https://unverified.globex.io")
     assert unverified_client.get("/history").status_code == 404
     assert get_current_tenant() is None
 
     # Unknown and reserved subdomains -> rejected (404)
-    assert TestClient(app, base_url="http://unknown.example.com").get("/history").status_code == 404
-    assert TestClient(app, base_url="http://admin.example.com").get("/history").status_code == 404
+    assert TestClient(app, base_url="https://unknown.example.com").get("/history").status_code == 404
+    assert TestClient(app, base_url="https://admin.example.com").get("/history").status_code == 404
 
-    # Suspended tenant -> 403
+    # Suspended tenant -> 404 before routing
     update_tenant_status(tenant_b.id, "suspended")
-    assert globex_client.get("/history").status_code == 403
+    assert globex_client.get("/history").status_code == 404
     assert get_current_tenant() is None
 
     # Deleted tenant -> 404
@@ -609,7 +640,7 @@ def test_host_middleware_routes_by_subdomain_and_verified_custom_domain_and_rese
 def test_init_db_migrates_control_and_existing_tenants():
     tenant_a, _ = create_tenant("init-alpha", "Init Alpha")
     summary = init_db()
-    assert summary["control"].current_version == "0001_initial"
+    assert summary["control"].current_version == "0002_admin_sessions"
     assert summary["tenants"][tenant_a.id].current_version == "0001_initial"
     assert control_database_path().exists()
 

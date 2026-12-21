@@ -878,25 +878,25 @@ def test_suspended_tenant_cannot_login_use_session_or_receive_webhooks(auth_env)
     # Suspend the tenant.
     update_tenant_status(tenant_id, "suspended")
 
-    # Existing session is rejected with 403.
-    assert client.get("/auth/me").status_code == 403
+    # Suspended tenant host is rejected with 404 before routing.
+    assert client.get("/auth/me").status_code == 404
 
-    # Fresh login is rejected with 403 and issues no session cookie.
+    # Fresh login is rejected with 404 and issues no session cookie.
     fresh = TestClient(app, base_url="https://suspendco.example.com")
     suspended_login = fresh.post(
         "/auth/login",
         json={"email": "owner@suspendco.test", "password": password},
     )
-    assert suspended_login.status_code == 403
+    assert suspended_login.status_code == 404
     assert settings.SESSION_COOKIE_NAME not in suspended_login.cookies
 
-    # Webhook delivery to suspended tenant is rejected with 403.
+    # Webhook delivery to suspended tenant is rejected with 404.
     webhook_resp = fresh.post(
         "/webhook/intercom",
         json={"data": {"item": {"id": "t_1"}}},
         headers={"X-Hub-Signature-256": "sha256=deadbeef"},
     )
-    assert webhook_resp.status_code == 403
+    assert webhook_resp.status_code == 404
 
 
 @pytest.mark.asyncio

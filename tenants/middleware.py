@@ -26,7 +26,24 @@ from tenants.service import (
     tenant_db_path,
 )
 
-_TENANT_SKIP_PATHS = frozenset({"/health", "/ready"})
+_TENANT_SKIP_PATHS = frozenset({"/health", "/ready", "/internal/caddy/allow"})
+
+
+def _is_admin_path(path: str) -> bool:
+    return path == "/admin" or path.startswith("/admin/")
+
+
+def _configured_base_domain() -> str:
+    return settings.BASE_DOMAIN.strip().lower().rstrip(".")
+
+
+def _configured_admin_host(base_domain: str) -> str:
+    if not base_domain:
+        return ""
+    admin_sub = (
+        (settings.ADMIN_SUBDOMAIN or "admin").strip().lower().rstrip(".") or "admin"
+    )
+    return f"{admin_sub}.{base_domain}"
 
 
 class TenantContextMiddleware:
@@ -42,6 +59,7 @@ class TenantContextMiddleware:
 
         path = scope.get("path", "")
         if path in _TENANT_SKIP_PATHS:
+            scope.setdefault("state", {})["tenant"] = None
             token = set_current_tenant(None)
             try:
                 await self.app(scope, receive, send)
@@ -50,29 +68,57 @@ class TenantContextMiddleware:
             return
 
         host = normalize_host(Headers(scope=scope).get("host"))
-        multi_tenant = bool(settings.BASE_DOMAIN.strip() or settings.PRODUCTION_MODE)
+        base_domain = _configured_base_domain()
+        admin_host = _configured_admin_host(base_domain)
+        multi_tenant = bool(base_domain or settings.PRODUCTION_MODE)
+        is_admin_route = _is_admin_path(path)
 
         tenant = None
-        try:
-            if multi_tenant:
-                tenant = resolve_tenant_for_host(host)
+        if multi_tenant:
+            if admin_host and host == admin_host:
+                if not is_admin_route:
+                    response = JSONResponse({"detail": "Not Found"}, status_code=404)
+                    await response(scope, receive, send)
+                    return
+                scope.setdefault("state", {})["host_kind"] = "admin"
+            elif is_admin_route:
+                response = JSONResponse({"detail": "Not Found"}, status_code=404)
+                await response(scope, receive, send)
+                return
+            elif base_domain and host in (base_domain, f"www.{base_domain}"):
+                scope.setdefault("state", {})["host_kind"] = "apex"
             else:
-                tenant = resolve_tenant_for_host(host)
-                if tenant is None:
-                    tenant = get_tenant_by_slug(settings.DEFAULT_TENANT_SLUG)
-        except sqlite3.OperationalError:
-            tenant = None
+                try:
+                    tenant = resolve_tenant_for_host(host)
+                except sqlite3.OperationalError:
+                    tenant = None
 
-        if tenant is not None and tenant.status not in USABLE_TENANT_STATUSES:
-            status_code = 403 if tenant.status == "suspended" else 404
-            detail = (
-                "Tenant suspended"
-                if tenant.status == "suspended"
-                else "Tenant not found"
-            )
-            response = JSONResponse({"detail": detail}, status_code=status_code)
-            await response(scope, receive, send)
-            return
+                if tenant is None or tenant.status not in USABLE_TENANT_STATUSES:
+                    response = JSONResponse(
+                        {"detail": "Tenant not found"},
+                        status_code=404,
+                    )
+                    await response(scope, receive, send)
+                    return
+                scope.setdefault("state", {})["host_kind"] = "tenant"
+        else:
+            if is_admin_route:
+                scope.setdefault("state", {})["host_kind"] = "admin"
+            else:
+                try:
+                    tenant = resolve_tenant_for_host(host)
+                    if tenant is None:
+                        tenant = get_tenant_by_slug(settings.DEFAULT_TENANT_SLUG)
+                except sqlite3.OperationalError:
+                    tenant = None
+
+                if tenant is not None and tenant.status not in USABLE_TENANT_STATUSES:
+                    response = JSONResponse(
+                        {"detail": "Tenant not found"},
+                        status_code=404,
+                    )
+                    await response(scope, receive, send)
+                    return
 
         ctx = (
             TenantContext(
@@ -96,12 +142,7 @@ class TenantContextMiddleware:
 
         try:
             await self.app(scope, receive, tracked_send)
-        except TenantStatusError:
-            if response_started:
-                raise
-            response = JSONResponse({"detail": "Tenant unavailable"}, status_code=403)
-            await response(scope, receive, send)
-        except (TenantContextError, TenantNotFoundError):
+        except (TenantStatusError, TenantContextError, TenantNotFoundError):
             if response_started:
                 raise
             response = JSONResponse({"detail": "Tenant not found"}, status_code=404)

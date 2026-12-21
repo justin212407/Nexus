@@ -20,6 +20,7 @@ from security.middleware import (
     SecurityHeadersMiddleware,
 )
 from security.rate_limit import SlidingWindowLimiter
+from tenants.middleware import TenantContextMiddleware
 
 
 def _cors_origins() -> list[str]:
@@ -55,6 +56,7 @@ def create_app() -> FastAPI:
     general_limiter = SlidingWindowLimiter(settings.RATE_LIMIT_PER_MINUTE)
     webhook_limiter = SlidingWindowLimiter(settings.WEBHOOK_RATE_LIMIT_PER_MINUTE)
 
+    app.add_middleware(TenantContextMiddleware)
     app.add_middleware(MaxBodySizeMiddleware)
     app.add_middleware(
         RateLimitMiddleware,

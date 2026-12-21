@@ -37,6 +37,11 @@ class Settings(BaseSettings):
     CONFIDENCE_THRESHOLD: int = 70
     DATABASE_URL: str = "sqlite:///nexus.db"
 
+    # -- Tenancy & storage --
+    CONTROL_DATABASE_URL: str = "sqlite:///data/control.db"
+    TENANTS_DATA_DIR: str = "data/tenants"
+    DEFAULT_TENANT_SLUG: str = "default"
+
     # -- Production / deployment --
     # Base domain for tenant subdomains, for example example.com.
     BASE_DOMAIN: str = ""

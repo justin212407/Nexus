@@ -124,16 +124,25 @@ def get_stats(column: str) -> dict:
     Called by api/history.py for classification_breakdown, severity_breakdown, top_services.
     Only allows specific columns to prevent SQL injection.
     """
-    allowed = {"root_cause", "severity", "affected_service"}
-    if column not in allowed:
+    queries = {
+        "root_cause": (
+            "SELECT root_cause, COUNT(*) as count "
+            "FROM incidents GROUP BY root_cause ORDER BY count DESC"
+        ),
+        "severity": (
+            "SELECT severity, COUNT(*) as count "
+            "FROM incidents GROUP BY severity ORDER BY count DESC"
+        ),
+        "affected_service": (
+            "SELECT affected_service, COUNT(*) as count "
+            "FROM incidents GROUP BY affected_service ORDER BY count DESC"
+        ),
+    }
+    query = queries.get(column)
+    if query is None:
         raise ValueError(f"Column '{column}' not permitted for stats query")
     with get_session() as db:
-        rows = db.execute(
-            f"""SELECT {column}, COUNT(*) as count
-                FROM incidents
-                GROUP BY {column}
-                ORDER BY count DESC""",
-        ).fetchall()
+        rows = db.execute(query).fetchall()
     return {r[0]: r[1] for r in rows if r[0] is not None}
 
 

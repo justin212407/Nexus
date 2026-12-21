@@ -25,7 +25,23 @@ active_ticket_runs: Set[str] = set()
 ticket_lock = asyncio.Lock()
 
 
+def demo_bypass_allowed() -> bool:
+    """Allow the local demo bypass only outside production and without a base domain."""
+    return bool(
+        settings.DEMO_MODE
+        and settings.LOCAL_DEV_BYPASS
+        and not settings.BASE_DOMAIN
+        and not settings.PRODUCTION_MODE
+    )
+
+
 def verify_hmac(body: bytes, signature: str) -> bool:
+    if settings.PRODUCTION_MODE and settings.INTERCOM_WEBHOOK_SECRET in (
+        "",
+        "demo_secret",
+    ):
+        return False
+
     expected = hmac.new(
         settings.INTERCOM_WEBHOOK_SECRET.encode(),
         body,
@@ -211,19 +227,28 @@ async def intercom_webhook(
     """
 
     body = await request.body()
+    if len(body) > settings.MAX_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Request body too large",
+        )
 
     signature = request.headers.get(
         "X-Hub-Signature-256",
         "",
     )
 
-    # Demo bypass for local testing
-    if not (settings.DEMO_MODE and signature == "sha256=demo_bypass"):
-        if not verify_hmac(body, signature):
+    if signature == "sha256=demo_bypass":
+        if not demo_bypass_allowed():
             raise HTTPException(
                 status_code=401,
                 detail="Invalid signature",
             )
+    elif not verify_hmac(body, signature):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid signature",
+        )
 
     try:
         payload = json.loads(body)

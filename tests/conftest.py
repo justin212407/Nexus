@@ -14,8 +14,12 @@ pytest_plugins = []
 
 @pytest.fixture(autouse=True)
 def ensure_demo_mode(monkeypatch):
-    """Ensure DEMO_MODE is enabled for all tests."""
+    """Ensure DEMO_MODE and local-only bypass are enabled for all tests."""
     monkeypatch.setattr(settings, "DEMO_MODE", True)
+    monkeypatch.setattr(settings, "LOCAL_DEV_BYPASS", True)
+    monkeypatch.setattr(settings, "BASE_DOMAIN", "")
+    monkeypatch.setattr(settings, "PRODUCTION_MODE", False)
+    monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", False)
 
 
 @pytest.fixture

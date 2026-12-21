@@ -14,15 +14,34 @@ def database_path() -> Path:
 
 
 def check_database() -> tuple[bool, str]:
-    """Check that SQLite can be opened and passes a quick integrity check."""
+    """Check SQLite integrity and the required application schema."""
+    path = database_path()
+    if not path.exists():
+        return False, "missing"
+
     try:
-        connection = sqlite3.connect(database_path(), timeout=2)
+        connection = sqlite3.connect(
+            f"{path.resolve().as_uri()}?mode=ro",
+            uri=True,
+            timeout=2,
+        )
         try:
             row = connection.execute("PRAGMA quick_check").fetchone()
-            ok = bool(row and row[0] == "ok")
+            if not row or row[0] != "ok":
+                return False, "quick_check_failed"
+
+            tables = {
+                row[0]
+                for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            required = {"incidents", "ticket_reviews", "review_actions"}
+            if not required.issubset(tables):
+                return False, "schema_missing"
         finally:
             connection.close()
-        return ok, "ok" if ok else "quick_check_failed"
+        return True, "ok"
     except Exception as exc:
         return False, exc.__class__.__name__
 

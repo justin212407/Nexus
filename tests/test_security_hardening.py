@@ -1,4 +1,6 @@
 import json
+import logging
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -9,7 +11,9 @@ from config import settings
 from db.session import init_db
 from main import create_app
 from security import health as readiness
-from security.logging import redact_text
+from security.hosts import is_host_allowed
+from security.logging import JsonFormatter, redact_text
+from security.middleware import MaxBodySizeMiddleware
 
 FIXTURES = Path(__file__).resolve().parents[1] / "mock_data"
 
@@ -119,14 +123,21 @@ def test_production_rejects_demo_secret(monkeypatch, tmp_path):
     assert response.status_code == 401
 
 
-def test_unknown_host_returns_404_before_routing(monkeypatch, tmp_path):
-    configure(monkeypatch, tmp_path, PRODUCTION_MODE=False)
+def test_unknown_host_returns_404_with_security_headers(monkeypatch, tmp_path):
+    configure(
+        monkeypatch,
+        tmp_path,
+        PRODUCTION_MODE=True,
+        BASE_DOMAIN="example.com",
+    )
     client = TestClient(create_app(), base_url="http://evil.example")
 
     response = client.get("/health")
 
     assert response.status_code == 404
     assert "access-control-allow-origin" not in response.headers
+    assert response.headers["strict-transport-security"].startswith("max-age=31536000")
+    assert "default-src 'self'" in response.headers["content-security-policy"]
 
 
 def test_security_headers_are_present(monkeypatch, tmp_path):
@@ -244,6 +255,25 @@ def test_rate_limit_returns_429_with_retry_after(monkeypatch, tmp_path):
     assert first.status_code == 200
     assert second.status_code == 429
     assert second.headers["retry-after"].isdigit()
+    assert "default-src 'self'" in second.headers["content-security-policy"]
+
+
+def test_rate_limit_is_aggregate_across_hostnames(monkeypatch, tmp_path):
+    configure(
+        monkeypatch,
+        tmp_path,
+        RATE_LIMIT_ENABLED=True,
+        RATE_LIMIT_PER_MINUTE=1,
+        WEBHOOK_RATE_LIMIT_PER_MINUTE=1,
+        BASE_DOMAIN="example.com",
+        ALLOWED_HOSTS="example.com,*.example.com,testserver",
+    )
+    app = create_app()
+    first_host = TestClient(app, base_url="http://a.example.com")
+    second_host = TestClient(app, base_url="http://b.example.com")
+
+    assert first_host.get("/history").status_code == 200
+    assert second_host.get("/history").status_code == 429
 
 
 def test_rate_limit_skips_readiness(monkeypatch, tmp_path):
@@ -286,6 +316,66 @@ def test_ready_returns_503_when_disk_check_fails(monkeypatch, tmp_path):
     assert response.json()["checks"]["disk_space"]["detail"] == "forced"
 
 
+def test_ready_fails_when_database_is_missing(monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path}/missing.db")
+
+    response = TestClient(create_app()).get("/ready")
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["database"]["detail"] == "missing"
+
+
+def test_ready_fails_when_schema_is_missing(monkeypatch, tmp_path):
+    empty_db = tmp_path / "empty.db"
+    sqlite3.connect(empty_db).close()
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{empty_db}")
+
+    response = TestClient(create_app()).get("/ready")
+
+    assert response.status_code == 503
+    assert response.json()["checks"]["database"]["detail"] == "schema_missing"
+
+
+@pytest.mark.asyncio
+async def test_streamed_body_over_limit_is_rejected(monkeypatch):
+    monkeypatch.setattr(settings, "MAX_REQUEST_BYTES", 10)
+
+    async def app(scope, receive, send):
+        while True:
+            message = await receive()
+            if (
+                message["type"] != "http.request"
+                or not message.get("more_body", False)
+            ):
+                break
+
+    middleware = MaxBodySizeMiddleware(app)
+    messages = [
+        {"type": "http.request", "body": b"x" * 6, "more_body": True},
+        {"type": "http.request", "body": b"x" * 6, "more_body": False},
+    ]
+    sent = []
+
+    async def receive():
+        return messages.pop(0)
+
+    async def send(message):
+        sent.append(message)
+
+    await middleware(
+        {"type": "http", "headers": [], "method": "POST", "path": "/"},
+        receive,
+        send,
+    )
+
+    starts = [message for message in sent if message["type"] == "http.response.start"]
+    assert starts and starts[0]["status"] == 413
+
+
+def test_ipv6_literal_host_is_allowed():
+    assert is_host_allowed("[::1]", ["[::1]"])
+
+
 def test_logs_redact_tokens_and_emails():
     text = "Authorization: Bearer sk-abcdefgh12345678 email sarah.chen@example.com"
 
@@ -294,6 +384,25 @@ def test_logs_redact_tokens_and_emails():
     assert "sk-abcdefgh12345678" not in redacted
     assert "sarah.chen@example.com" not in redacted
     assert "[REDACTED_EMAIL]" in redacted
+
+
+def test_logs_redact_quoted_keys_and_every_cookie_pair():
+    quoted = redact_text('{"access_token":"abc123456"}')
+    cookie = redact_text("Cookie: session=abc123; refresh=def456")
+
+    assert "abc123456" not in quoted
+    assert "abc123" not in cookie
+    assert "def456" not in cookie
+
+
+def test_formatter_redacts_structured_string_fields():
+    record = logging.LogRecord("test", logging.INFO, __file__, 1, "ok", (), None)
+    record.path = "/alice@example.com"
+
+    formatted = JsonFormatter().format(record)
+
+    assert "alice@example.com" not in formatted
+    assert "[REDACTED_EMAIL]" in formatted
 
 
 def test_request_id_is_echoed_or_generated(monkeypatch, tmp_path):

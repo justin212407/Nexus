@@ -110,8 +110,12 @@ class HostAllowlistMiddleware:
         await self.app(scope, receive, send)
 
 
+class _BodyTooLarge(Exception):
+    """Raised when a request body exceeds the configured limit."""
+
+
 class MaxBodySizeMiddleware:
-    """Reject requests whose declared body is too large."""
+    """Reject requests whose declared or streamed body is too large."""
 
     def __init__(self, app):
         self.app = app
@@ -135,7 +139,34 @@ class MaxBodySizeMiddleware:
                 await response(scope, receive, send)
                 return
 
-        await self.app(scope, receive, send)
+        received = 0
+        response_started = False
+
+        async def limited_receive():
+            nonlocal received
+            message = await receive()
+            if message["type"] == "http.request":
+                received += len(message.get("body", b""))
+                if received > settings.MAX_REQUEST_BYTES:
+                    raise _BodyTooLarge
+            return message
+
+        async def tracked_send(message):
+            nonlocal response_started
+            if message["type"] == "http.response.start":
+                response_started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracked_send)
+        except _BodyTooLarge:
+            if response_started:
+                return
+            response = JSONResponse(
+                {"detail": "Request body too large"},
+                status_code=413,
+            )
+            await response(scope, receive, send)
 
 
 class RateLimitMiddleware:
@@ -173,11 +204,10 @@ class RateLimitMiddleware:
             if forwarded:
                 client_ip = forwarded.split(",", 1)[0].strip() or client_ip
 
-        host = normalize_host(headers.get("host"))
         bucket = "webhook" if path.startswith("/webhook") else "api"
         limiter = self.webhook_limiter if bucket == "webhook" else self.general_limiter
 
-        allowed, retry_after = limiter.allow(f"{client_ip}:{host}:{bucket}")
+        allowed, retry_after = limiter.allow(f"{client_ip}:{bucket}")
         if not allowed:
             response = JSONResponse(
                 {"detail": "Too many requests"},

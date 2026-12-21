@@ -49,7 +49,8 @@ Terminate TLS at Caddy when Cloudflare is not proxying, or use a Cloudflare orig
 - [ ] `caddy validate` passes.
 - [ ] Apex and `www` serve the SPA over HTTPS.
 - [ ] A tenant subdomain reaches the API and SSE.
-- [ ] Unknown hosts return 404 before Caddy requests a certificate.
+- [ ] Unknown hosts are rejected by the Caddy `ask` endpoint before certificate issuance.
+- [ ] An HTTP 404 is verified separately on a host that already has a certificate or over plain HTTP.
 - [ ] `/stream` receives events without proxy buffering.
 - [ ] Security headers are present on HTML and API responses.
 

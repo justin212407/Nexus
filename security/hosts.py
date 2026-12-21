@@ -62,7 +62,7 @@ def is_host_allowed(host: str, patterns: list[str] | None = None) -> bool:
             suffix = pattern[1:]
             if host.endswith(suffix):
                 return True
-        elif fnmatchcase(host, pattern):
+        elif host == pattern or fnmatchcase(host, pattern):
             return True
 
     return False

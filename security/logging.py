@@ -14,17 +14,25 @@ _request_id: ContextVar[str] = ContextVar("request_id", default="-")
 _EMAIL_PATTERN = re.compile(
     r"(?<![\w.+-])[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}(?![\w.-])"
 )
+_COOKIE_PATTERN = re.compile(
+    r"(?i)\b(cookie|set-cookie)\s*:\s*[^\n]+"
+)
 _KEY_VALUE_PATTERN = re.compile(
-    r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|"
-    r"x-hub-signature(?:-256)?|token|secret|password|api[_-]?key)\b"
-    r"\s*[:=]\s*([^\s,;]+)"
+    r"(?ix)"
+    r"[\"']?("
+    r"access[_-]?token|refresh[_-]?token|api[_-]?key|authorization|"
+    r"proxy-authorization|x-hub-signature(?:-256)?|token|secret|"
+    r"password|private[_-]?key|client[_-]?secret"
+    r")[\"']?\s*[:=]\s*"
+    r"(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
 _BEARER_PATTERN = re.compile(
     r"(?i)\b(bearer|basic)\s+([A-Za-z0-9._~+/=-]{8,})"
 )
 _TOKEN_PATTERN = re.compile(
     r"\b(sk-[A-Za-z0-9_-]{8,}|xox[baprs]-[A-Za-z0-9-]{8,}|"
-    r"ghp_[A-Za-z0-9]{8,}|lin_api_[A-Za-z0-9]{8,}|"
+    r"ghp_[A-Za-z0-9]{8,}|gho_[A-Za-z0-9]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{8,}|lin_api_[A-Za-z0-9]{8,}|"
     r"sha(?:1|256)=[A-Fa-f0-9]{8,})\b"
 )
 
@@ -49,7 +57,8 @@ def redact_text(value: str) -> str:
     if not value:
         return value
 
-    text = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", value)
+    text = _COOKIE_PATTERN.sub(lambda match: f"{match.group(1)}: [REDACTED]", value)
+    text = _EMAIL_PATTERN.sub("[REDACTED_EMAIL]", text)
     text = _BEARER_PATTERN.sub(lambda match: f"{match.group(1)} [REDACTED]", text)
     text = _KEY_VALUE_PATTERN.sub(
         lambda match: f"{match.group(1)}=[REDACTED]",
@@ -68,12 +77,13 @@ class JsonFormatter(logging.Formatter):
             "level": record.levelname,
             "logger": record.name,
             "message": redact_text(record.getMessage()),
-            "request_id": get_request_id(),
+            "request_id": redact_text(get_request_id()),
         }
 
         for field in ("method", "path", "status", "duration_ms"):
             if hasattr(record, field):
-                payload[field] = getattr(record, field)
+                value = getattr(record, field)
+                payload[field] = redact_text(value) if isinstance(value, str) else value
 
         if record.exc_info:
             payload["exception"] = redact_text(self.formatException(record.exc_info))

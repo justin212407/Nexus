@@ -63,7 +63,8 @@ Owner: issue #41.
 - [ ] HSTS after TLS is stable.
 - [ ] SSE buffering disabled.
 - [ ] Request body limit at the edge.
-- [ ] Unknown tenant hosts return 404 without a certificate.
+- [ ] Unknown tenant hosts are rejected by the Caddy `ask` endpoint and no certificate is issued.
+- [ ] An HTTP 404 is verified separately on a host that already has a certificate or over plain HTTP.
 - [ ] Cloudflare proxy mode and origin certificate verified.
 
 Owner: issue #36.
@@ -103,12 +104,14 @@ Current baseline on 2026-12-19:
 
 ## Commands
 
+Activate the project virtual environment first, then run:
+
 ```bash
-/Users/justin/project/Nexus/.venv/bin/python -m pytest -q
-cd frontend && NODE_ENV=test npm test -- --run && npm run build
+python -m pytest -q
+(cd frontend && NODE_ENV=test npm test -- --run && npm run build)
 uvx pip-audit -r requirements.txt
 uvx bandit -r agents api coral db integrations models pipeline security -lll
-cd frontend && npm audit --omit=dev
+(cd frontend && npm audit --omit=dev)
 ```
 
 ## Launch gate

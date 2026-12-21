@@ -55,7 +55,6 @@ def create_app() -> FastAPI:
     general_limiter = SlidingWindowLimiter(settings.RATE_LIMIT_PER_MINUTE)
     webhook_limiter = SlidingWindowLimiter(settings.WEBHOOK_RATE_LIMIT_PER_MINUTE)
 
-    app.add_middleware(SecurityHeadersMiddleware)
     app.add_middleware(MaxBodySizeMiddleware)
     app.add_middleware(
         RateLimitMiddleware,
@@ -79,6 +78,9 @@ def create_app() -> FastAPI:
                 "X-Request-ID",
             ],
         )
+
+    # Added last so it wraps every early-return middleware and response.
+    app.add_middleware(SecurityHeadersMiddleware)
 
     app.include_router(webhook_router)
     app.include_router(history_router)

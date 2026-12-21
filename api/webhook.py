@@ -133,6 +133,13 @@ def check_coral_sources_health() -> dict:
     }
 
 
+async def _emit_sse(event: dict, tenant_id: str | None) -> None:
+    if tenant_id is not None:
+        await broadcast(event, tenant_id=tenant_id)
+    else:
+        await broadcast(event)
+
+
 async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
     """
     Executes the Nexus graph pipeline for a ticket.
@@ -147,77 +154,78 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
 
     try:
         with ctx_manager:
-            # START EVENT
-            await broadcast({
-                "event": "started",
-                "ticket_id": ticket.ticket_id,
-                "customer_email": ticket.customer_email,
-                "message_body": ticket.message_body,
-                "environment": "demo" if settings.DEMO_MODE else "live",
-                "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            })
+            try:
+                # START EVENT
+                await _emit_sse({
+                    "event": "started",
+                    "ticket_id": ticket.ticket_id,
+                    "customer_email": ticket.customer_email,
+                    "message_body": ticket.message_body,
+                    "environment": "demo" if settings.DEMO_MODE else "live",
+                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                }, tenant_id)
 
-            # CHECK SOURCES HEALTH
-            health = check_coral_sources_health()
-            await broadcast({
-                "event": "sources_checked",
-                "ticket_id": ticket.ticket_id,
-                "available_sources": health["available_sources"],
-                "source_count": health["count"],
-                "healthy": health["healthy"],
-            })
+                # CHECK SOURCES HEALTH
+                health = check_coral_sources_health()
+                await _emit_sse({
+                    "event": "sources_checked",
+                    "ticket_id": ticket.ticket_id,
+                    "available_sources": health["available_sources"],
+                    "source_count": health["count"],
+                    "healthy": health["healthy"],
+                }, tenant_id)
 
-            # Run graph
-            final_state = await nexus_graph.ainvoke({
-                "ticket": ticket
-            })
+                # Run graph
+                final_state = await nexus_graph.ainvoke({
+                    "ticket": ticket
+                })
 
-            await broadcast({
-                "event": "coral_done",
-                "ticket_id": ticket.ticket_id,
-                "row_count": len(final_state.get("result_set", [])),
-            })
+                await _emit_sse({
+                    "event": "coral_done",
+                    "ticket_id": ticket.ticket_id,
+                    "row_count": len(final_state.get("result_set", [])),
+                }, tenant_id)
 
-            signals_found = []
-            if getattr(final_state.get("sentry_signal"), "found", False):
-                signals_found.append("sentry")
-            if getattr(final_state.get("slack_signal"), "found", False):
-                signals_found.append("slack")
-            if getattr(final_state.get("deploy_signal"), "found", False):
-                signals_found.append("deploy")
-            if getattr(final_state.get("linear_signal"), "found", False):
-                signals_found.append("linear")
+                signals_found = []
+                if getattr(final_state.get("sentry_signal"), "found", False):
+                    signals_found.append("sentry")
+                if getattr(final_state.get("slack_signal"), "found", False):
+                    signals_found.append("slack")
+                if getattr(final_state.get("deploy_signal"), "found", False):
+                    signals_found.append("deploy")
+                if getattr(final_state.get("linear_signal"), "found", False):
+                    signals_found.append("linear")
 
-            await broadcast({
-                "event": "signal_done",
-                "ticket_id": ticket.ticket_id,
-                "signals_found": signals_found,
-            })
+                await _emit_sse({
+                    "event": "signal_done",
+                    "ticket_id": ticket.ticket_id,
+                    "signals_found": signals_found,
+                }, tenant_id)
 
-            brief = final_state.get("brief")
+                brief = final_state.get("brief")
 
-            await broadcast({
-                "event": "synthesis_done",
-                "ticket_id": ticket.ticket_id,
-                "confidence_pct": brief.confidence_pct if brief else 0,
-                "root_cause": brief.root_cause if brief else "unknown",
-            })
+                await _emit_sse({
+                    "event": "synthesis_done",
+                    "ticket_id": ticket.ticket_id,
+                    "confidence_pct": brief.confidence_pct if brief else 0,
+                    "root_cause": brief.root_cause if brief else "unknown",
+                }, tenant_id)
 
-            # SUCCESS EVENT
-            await broadcast({
-                "event": "completed",
-                "ticket_id": ticket.ticket_id,
-                "brief": brief.model_dump() if brief else None,
-            })
+                # SUCCESS EVENT
+                await _emit_sse({
+                    "event": "completed",
+                    "ticket_id": ticket.ticket_id,
+                    "brief": brief.model_dump() if brief else None,
+                }, tenant_id)
 
-    except Exception as e:
-        # ERROR EVENT
-        logger.error(f"Pipeline failed for ticket {ticket.ticket_id}: {str(e)}", exc_info=True)
-        await broadcast({
-            "event": "error",
-            "ticket_id": ticket.ticket_id,
-            "message": str(e),
-        })
+            except Exception as e:
+                # ERROR EVENT
+                logger.error(f"Pipeline failed for ticket {ticket.ticket_id}: {str(e)}", exc_info=True)
+                await _emit_sse({
+                    "event": "error",
+                    "ticket_id": ticket.ticket_id,
+                    "message": str(e),
+                }, tenant_id)
 
     finally:
         # Cleanup dedup state

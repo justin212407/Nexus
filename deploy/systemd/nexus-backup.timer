@@ -1,0 +1,11 @@
+[Unit]
+Description=Run NEXUS nightly encrypted SQLite backup
+
+[Timer]
+OnCalendar=*-*-* 03:15:00 UTC
+RandomizedDelaySec=15m
+Persistent=true
+Unit=nexus-backup.service
+
+[Install]
+WantedBy=timers.target

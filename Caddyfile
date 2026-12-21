@@ -1,0 +1,84 @@
+# NEXUS Production Edge Proxy (Caddy v2)
+# Serves the built SPA from /srv/frontend and proxies API, SSE, and webhooks
+# to the single-worker FastAPI service on the same origin (ADR 0003 & 0010).
+
+{
+	email {$ACME_EMAIL:admin@example.com}
+	on_demand_tls {
+		# Implemented by issue #39: returns HTTP 200 only for active tenant
+		# subdomains, apex/www hosts, and verified custom domains.
+		ask {$CADDY_TLS_ASK_URL:http://api:8000/internal/caddy/allow}
+	}
+	servers {
+		trusted_proxies static private_ranges
+		client_ip_headers CF-Connecting-IP X-Forwarded-For
+	}
+}
+
+(security_headers) {
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		X-Frame-Options "DENY"
+		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+		Cross-Origin-Opener-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self' data:; connect-src 'self'; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'; object-src 'none'"
+	}
+}
+
+(nexus_app) {
+	# Enforce request body limit at the edge (matches MAX_REQUEST_BYTES=1MB).
+	request_body {
+		max_size 1MB
+	}
+
+	# Never expose internal control endpoints (such as /internal/caddy/allow) publicly.
+	handle /internal* {
+		respond 404
+	}
+
+	# SSE stream: disable response buffering and skip compression so events flush immediately.
+	handle /stream {
+		reverse_proxy api:8000 {
+			flush_interval -1
+		}
+	}
+
+	# Compress non-SSE responses.
+	@compressible {
+		not path /stream
+	}
+	encode @compressible zstd gzip
+
+	# Backend API and webhook routes.
+	@api {
+		path /health /ready /history /stats /webhook /webhook/* /tickets /tickets/* /demo /demo/* /auth /auth/* /tenant /tenant/* /onboarding /onboarding/* /admin /admin/* /api /api/*
+	}
+	handle @api {
+		reverse_proxy api:8000
+	}
+
+	@assets {
+		path /assets/*
+	}
+
+	# Built Vite SPA static files with immutable asset caching and SPA fallback.
+	handle {
+		root * /srv/frontend
+		header @assets Cache-Control "public, max-age=31536000, immutable"
+		try_files {path} /index.html
+		file_server
+	}
+}
+
+# Catch-all HTTPS block for apex, www, tenant subdomains, and verified custom domains.
+# On-demand TLS only issues certificates after the ask endpoint authorizes the host.
+https:// {
+	tls {
+		on_demand
+	}
+	import security_headers
+	import nexus_app
+}

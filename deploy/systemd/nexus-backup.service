@@ -1,0 +1,14 @@
+[Unit]
+Description=NEXUS Nightly Encrypted SQLite Backup
+After=network-online.target docker.service nexus.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=nexus
+Group=nexus
+WorkingDirectory=/opt/nexus
+ExecStart=/usr/bin/docker compose --profile backup run --rm backup
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=6

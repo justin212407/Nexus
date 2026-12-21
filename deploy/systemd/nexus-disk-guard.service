@@ -1,0 +1,7 @@
+[Unit]
+Description=NEXUS Disk Space Guard
+After=local-fs.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/nexus-disk-guard.sh

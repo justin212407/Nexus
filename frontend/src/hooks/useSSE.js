@@ -5,7 +5,7 @@ export function useSSE(url) {
   const [connected, setConnected] = useState(false);
   const [connectionEpoch, setConnectionEpoch] = useState(0);
   useEffect(() => {
-    const source = new EventSource(url);
+    const source = new EventSource(url, { withCredentials: true });
     source.onopen = () => {
       setConnected(true);
       setConnectionEpoch((n) => n + 1);

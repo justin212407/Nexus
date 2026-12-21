@@ -1,3 +1,5 @@
+import { apiRequest } from "./auth";
+
 export const ROOT_CAUSES = {
   known_bug: "Known bug",
   service_degradation: "Service degradation",
@@ -137,27 +139,5 @@ export function draftKey(mode, ticket) {
   return `${mode}:${ticket.ticket_id}`;
 }
 export async function request(url, options = {}) {
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 20000);
-  try {
-    const res = await fetch(url, {
-      ...options,
-      signal: controller.signal,
-      headers: { "Content-Type": "application/json", ...options.headers },
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok)
-      throw new Error(
-        typeof data.detail === "string"
-          ? data.detail
-          : `Request failed (${res.status}). Please try again.`,
-      );
-    return data;
-  } catch (error) {
-    if (error.name === "AbortError")
-      throw new Error("The request timed out. Its outcome is not confirmed.");
-    throw error;
-  } finally {
-    clearTimeout(timeout);
-  }
+  return apiRequest(url, options);
 }

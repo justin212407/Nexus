@@ -4,13 +4,18 @@ import {
   ArrowRight,
   BarChart3,
   Check,
+  ChevronDown,
   FlaskConical,
   Inbox as InboxIcon,
+  LogOut,
   PanelLeftClose,
   PanelLeftOpen,
   Search,
+  Settings as SettingsIcon,
   ShieldCheck,
+  SlidersHorizontal,
   TriangleAlert,
+  User as UserIcon,
 } from "lucide-react";
 import { Logo } from "./components/Icon";
 import TicketQueue from "./components/TicketQueue";
@@ -21,12 +26,31 @@ import DemoLab from "./components/DemoLab";
 import { useIsMobile } from "./hooks/use-mobile";
 import { useDrafts, useWorkspace } from "./hooks/useWorkspace";
 import {
+  clearAuthState,
+  fetchAdminMe,
+  fetchAuthMe,
+  fetchTenantConfig,
+  isAuthPublicPath,
+  logoutUser,
+  normalizePathname,
+  setCsrfToken,
+  setUnauthorizedHandler,
+} from "./lib/auth";
+import {
   draftKey,
   request,
   reviewState,
   sortTickets,
   ticketTitle,
 } from "./lib/workspace";
+import Marketing from "./pages/Marketing";
+import Signup from "./pages/Signup";
+import Login from "./pages/Login";
+import VerifyEmail from "./pages/VerifyEmail";
+import ResetPassword from "./pages/ResetPassword";
+import Onboarding from "./pages/Onboarding";
+import Settings from "./pages/Settings";
+import Admin from "./pages/Admin";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,6 +62,15 @@ import {
   CommandItem,
   CommandList,
 } from "@/components/ui/command";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "@/components/ui/dropdown-menu";
 import {
   ResizableHandle,
   ResizablePanel,
@@ -53,12 +86,387 @@ const SCENARIOS = [
   ["stripe_outage", "Stripe Outage"],
 ];
 
+const FALLBACK_TENANT_CONFIG = {
+  host_role: "local",
+  multi_tenant: false,
+  production_mode: false,
+  demo_mode: true,
+  signup_enabled: true,
+  turnstile_site_key: "",
+  base_domain: "",
+  tenant: null,
+};
+
 function readView() {
   const value = window.location.hash.slice(1);
   return ["inbox", "insights", "demo"].includes(value) ? value : "inbox";
 }
 
+function readPathname() {
+  return normalizePathname(window.location.pathname);
+}
+
 export default function App() {
+  const [pathname, setPathname] = useState(readPathname);
+  const [tenantConfig, setTenantConfig] = useState(null);
+  const [user, setUser] = useState(null);
+  const [adminUser, setAdminUser] = useState(null);
+  const [bootstrapping, setBootstrapping] = useState(true);
+  const [authNotice, setAuthNotice] = useState(null);
+
+  const navigatePath = useCallback((nextPath, { replace = false } = {}) => {
+    const target = nextPath || "/";
+    const current = window.location.pathname + window.location.search;
+    if (current !== target) {
+      if (replace) {
+        window.history.replaceState(null, "", target);
+      } else {
+        window.history.pushState(null, "", target);
+      }
+    }
+    setPathname(normalizePathname(target.split("?")[0]));
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setPathname(readPathname());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const refreshTenantConfig = useCallback(async () => {
+    try {
+      const cfg = await fetchTenantConfig();
+      setTenantConfig(cfg);
+      return cfg;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    async function bootstrap() {
+      setBootstrapping(true);
+      let cfg = FALLBACK_TENANT_CONFIG;
+      try {
+        cfg = await fetchTenantConfig();
+      } catch {
+        cfg = FALLBACK_TENANT_CONFIG;
+      }
+      if (!active) return;
+      setTenantConfig(cfg);
+
+      const currentPath = readPathname();
+      const isAdminRoute =
+        cfg.host_role === "admin" ||
+        (!cfg.multi_tenant &&
+          (currentPath === "/admin" || currentPath.startsWith("/admin/")));
+
+      if (isAdminRoute) {
+        try {
+          const me = await fetchAdminMe();
+          if (active) setAdminUser(me);
+        } catch {
+          if (active) setAdminUser(null);
+        }
+      } else if (cfg.host_role === "tenant" || cfg.host_role === "local") {
+        try {
+          const me = await fetchAuthMe();
+          if (active) setUser(me);
+        } catch {
+          if (active) setUser(null);
+        }
+      }
+
+      if (active) setBootstrapping(false);
+    }
+
+    bootstrap();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const isLocalAdminPath =
+    tenantConfig &&
+    !tenantConfig.multi_tenant &&
+    (pathname === "/admin" || pathname.startsWith("/admin/"));
+
+  const effectiveHostRole =
+    tenantConfig?.host_role === "admin" || isLocalAdminPath
+      ? "admin"
+      : tenantConfig?.host_role || "local";
+
+  // Refresh admin session when navigating into /admin in local mode.
+  useEffect(() => {
+    if (!bootstrapping && isLocalAdminPath && !adminUser) {
+      fetchAdminMe()
+        .then((me) => setAdminUser(me))
+        .catch(() => setAdminUser(null));
+    }
+  }, [bootstrapping, isLocalAdminPath, adminUser]);
+
+  // Register global 401 handler without redirect loops.
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      if (effectiveHostRole === "admin") {
+        setAdminUser(null);
+        const current = readPathname();
+        if (current !== "/admin/login" && current !== "/admin") {
+          navigatePath("/admin/login", { replace: true });
+        }
+        return;
+      }
+
+      setUser(null);
+      if (effectiveHostRole === "tenant" || tenantConfig?.multi_tenant) {
+        const current = readPathname();
+        if (!isAuthPublicPath(current)) {
+          setAuthNotice("Your session expired. Please sign in again.");
+          navigatePath("/login", { replace: true });
+        }
+      }
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [effectiveHostRole, tenantConfig?.multi_tenant, navigatePath]);
+
+  // Redirect unauthenticated users on protected tenant routes to /login once.
+  useEffect(() => {
+    if (
+      !bootstrapping &&
+      effectiveHostRole === "tenant" &&
+      !user &&
+      !isAuthPublicPath(pathname)
+    ) {
+      navigatePath("/login", { replace: true });
+    }
+  }, [bootstrapping, effectiveHostRole, user, pathname, navigatePath]);
+
+  // Redirect already authenticated tenant user away from /login.
+  useEffect(() => {
+    if (
+      !bootstrapping &&
+      effectiveHostRole === "tenant" &&
+      user &&
+      pathname === "/login"
+    ) {
+      navigatePath("/", { replace: true });
+    }
+  }, [bootstrapping, effectiveHostRole, user, pathname, navigatePath]);
+
+  const handleLoginSuccess = useCallback(
+    (result) => {
+      if (result?.csrf_token) {
+        setCsrfToken(result.csrf_token);
+      }
+      setUser(result?.user || result || null);
+      setAuthNotice(null);
+      navigatePath("/");
+    },
+    [navigatePath],
+  );
+
+  const handleLogout = useCallback(async () => {
+    try {
+      await logoutUser();
+    } catch {
+      clearAuthState();
+    }
+    setUser(null);
+    setAuthNotice("You have signed out.");
+    navigatePath("/login");
+  }, [navigatePath]);
+
+  const handleAdminLoginSuccess = useCallback(
+    (result) => {
+      if (result?.csrf_token) {
+        setCsrfToken(result.csrf_token);
+      }
+      setAdminUser(result?.admin || result || null);
+      if (readPathname() === "/admin/login") {
+        navigatePath(tenantConfig?.host_role === "admin" ? "/" : "/admin", {
+          replace: true,
+        });
+      }
+    },
+    [navigatePath, tenantConfig?.host_role],
+  );
+
+  const handleAdminLogoutSuccess = useCallback(() => {
+    clearAuthState();
+    setAdminUser(null);
+  }, []);
+
+  if (bootstrapping) {
+    return (
+      <div className="flex min-h-dvh items-center justify-center bg-background px-4">
+        <div
+          role="status"
+          aria-live="polite"
+          className="flex items-center gap-3 text-sm text-ink-secondary"
+        >
+          <span className="size-4 animate-spin rounded-full border-2 border-primary border-r-transparent" />
+          <span>Loading workspace…</span>
+        </div>
+      </div>
+    );
+  }
+
+  // 1. Platform Admin Console
+  if (effectiveHostRole === "admin") {
+    return (
+      <Admin
+        adminUser={adminUser}
+        onAdminLoginSuccess={handleAdminLoginSuccess}
+        onAdminLogoutSuccess={handleAdminLogoutSuccess}
+      />
+    );
+  }
+
+  // 2. Apex Host (Marketing, Signup, Verify Email, Reset Password)
+  if (effectiveHostRole === "apex") {
+    if (pathname === "/signup") {
+      return <Signup tenantConfig={tenantConfig} onNavigate={navigatePath} />;
+    }
+    if (pathname === "/verify-email") {
+      return (
+        <VerifyEmail tenantConfig={tenantConfig} onNavigate={navigatePath} />
+      );
+    }
+    if (pathname === "/reset-password") {
+      return (
+        <ResetPassword tenantConfig={tenantConfig} onNavigate={navigatePath} />
+      );
+    }
+    if (pathname === "/login") {
+      return (
+        <Login
+          tenantConfig={tenantConfig}
+          onLoginSuccess={handleLoginSuccess}
+          onNavigate={navigatePath}
+          notice={authNotice}
+        />
+      );
+    }
+    return <Marketing tenantConfig={tenantConfig} onNavigate={navigatePath} />;
+  }
+
+  // 3. Tenant Host (Auth-gated workspace, Onboarding, Settings, Auth flows)
+  if (effectiveHostRole === "tenant") {
+    if (pathname === "/verify-email") {
+      return (
+        <VerifyEmail tenantConfig={tenantConfig} onNavigate={navigatePath} />
+      );
+    }
+    if (pathname === "/reset-password") {
+      return (
+        <ResetPassword tenantConfig={tenantConfig} onNavigate={navigatePath} />
+      );
+    }
+    if (pathname === "/signup") {
+      return <Signup tenantConfig={tenantConfig} onNavigate={navigatePath} />;
+    }
+    if (!user || pathname === "/login") {
+      return (
+        <Login
+          tenantConfig={tenantConfig}
+          onLoginSuccess={handleLoginSuccess}
+          onNavigate={navigatePath}
+          notice={authNotice}
+        />
+      );
+    }
+    if (pathname === "/onboarding") {
+      return (
+        <Onboarding
+          tenantConfig={tenantConfig}
+          user={user}
+          onNavigate={navigatePath}
+          onLogout={handleLogout}
+        />
+      );
+    }
+    if (pathname === "/settings") {
+      return (
+        <Settings
+          tenantConfig={tenantConfig}
+          user={user}
+          onNavigate={navigatePath}
+          onLogout={handleLogout}
+          onConfigRefresh={refreshTenantConfig}
+        />
+      );
+    }
+    return (
+      <DashboardWorkspace
+        tenantConfig={tenantConfig}
+        user={user}
+        onNavigatePath={navigatePath}
+        onLogout={handleLogout}
+      />
+    );
+  }
+
+  // 4. Local Single-Tenant Mode (preserves full existing local/demo UX + optional subpages)
+  if (pathname === "/marketing") {
+    return <Marketing tenantConfig={tenantConfig} onNavigate={navigatePath} />;
+  }
+  if (pathname === "/signup") {
+    return <Signup tenantConfig={tenantConfig} onNavigate={navigatePath} />;
+  }
+  if (pathname === "/login") {
+    return (
+      <Login
+        tenantConfig={tenantConfig}
+        onLoginSuccess={handleLoginSuccess}
+        onNavigate={navigatePath}
+        notice={authNotice}
+      />
+    );
+  }
+  if (pathname === "/verify-email") {
+    return (
+      <VerifyEmail tenantConfig={tenantConfig} onNavigate={navigatePath} />
+    );
+  }
+  if (pathname === "/reset-password") {
+    return (
+      <ResetPassword tenantConfig={tenantConfig} onNavigate={navigatePath} />
+    );
+  }
+  if (pathname === "/onboarding") {
+    return (
+      <Onboarding
+        tenantConfig={tenantConfig}
+        user={user}
+        onNavigate={navigatePath}
+        onLogout={user ? handleLogout : undefined}
+      />
+    );
+  }
+  if (pathname === "/settings") {
+    return (
+      <Settings
+        tenantConfig={tenantConfig}
+        user={user}
+        onNavigate={navigatePath}
+        onLogout={user ? handleLogout : undefined}
+        onConfigRefresh={refreshTenantConfig}
+      />
+    );
+  }
+
+  return (
+    <DashboardWorkspace
+      tenantConfig={tenantConfig}
+      user={user}
+      onNavigatePath={navigatePath}
+      onLogout={user ? handleLogout : undefined}
+    />
+  );
+}
+
+function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
   const workspace = useWorkspace();
   const {
     tickets,
@@ -86,11 +494,25 @@ export default function App() {
   const queuePanelRef = useRef(null);
   const mode = config?.mode;
 
+  const tenant = tenantConfig?.tenant || null;
+  const demoAllowed =
+    !tenantConfig?.production_mode &&
+    tenantConfig?.demo_mode !== false &&
+    mode === "demo";
+
   useEffect(() => {
     const handler = () => setView(readView());
     window.addEventListener("hashchange", handler);
     return () => window.removeEventListener("hashchange", handler);
   }, []);
+
+  useEffect(() => {
+    if (tenant?.display_name) {
+      document.title = `${tenant.display_name} - NEXUS`;
+    } else {
+      document.title = "NEXUS";
+    }
+  }, [tenant?.display_name]);
 
   useEffect(() => {
     const onKey = (event) => {
@@ -236,7 +658,7 @@ export default function App() {
             ? () => select(filtered[position + 1].ticket_id)
             : null
         }
-        position={position >= 0 ? position + 1 : "—"}
+        position={position >= 0 ? position + 1 : "-"}
         total={filtered.length}
       />
     ) : (
@@ -271,7 +693,7 @@ export default function App() {
           ? "Loading saved tickets and connecting to new activity."
           : "Select a ticket to review its response, understand the evidence, and decide what happens next."}
       </p>
-      {mode === "demo" && !loading && (
+      {demoAllowed && !loading && (
         <Button className="mt-5" onClick={() => navigate("demo")}>
           <FlaskConical />
           Explore the demo
@@ -297,10 +719,10 @@ export default function App() {
     onSeverity: setSeverity,
     scope,
     onScope: changeScope,
-    mode,
+    mode: demoAllowed ? mode : mode === "demo" ? "live" : mode,
     total: environmentTickets.length,
     loading,
-    onDemo: () => navigate("demo"),
+    onDemo: demoAllowed ? () => navigate("demo") : undefined,
     onRefresh: refresh,
   };
 
@@ -311,7 +733,7 @@ export default function App() {
         className="skip-link"
         onClick={(event) => {
           event.preventDefault();
-          document.getElementById("main-content").focus();
+          document.getElementById("main-content")?.focus();
         }}
       >
         Skip to workspace
@@ -326,9 +748,25 @@ export default function App() {
           <span>NEXUS</span>
         </a>
         <Separator orientation="vertical" className="hidden h-5 md:block" />
-        <span className="hidden text-[13px] text-muted-foreground md:inline">
-          Support workspace
-        </span>
+        {tenant?.display_name ? (
+          <div className="flex items-center gap-2">
+            <span
+              className="text-[13px] font-medium text-foreground"
+              data-testid="tenant-display-name"
+            >
+              {tenant.display_name}
+            </span>
+            {tenant.slug && (
+              <span className="hidden font-mono text-[11px] text-muted-foreground lg:inline">
+                {tenant.slug}
+              </span>
+            )}
+          </div>
+        ) : (
+          <span className="hidden text-[13px] text-muted-foreground md:inline">
+            Support workspace
+          </span>
+        )}
         {view === "inbox" && !isMobile && (
           <Button
             variant="ghost"
@@ -346,7 +784,7 @@ export default function App() {
           {[
             { id: "inbox", label: "Inbox", icon: InboxIcon },
             { id: "insights", label: "Insights", icon: BarChart3 },
-            ...(mode === "demo"
+            ...(demoAllowed
               ? [{ id: "demo", label: "Demo lab", icon: FlaskConical }]
               : []),
           ].map(({ id, label, icon: NavIcon }) => (
@@ -388,7 +826,7 @@ export default function App() {
             />
             {connected ? "Connected" : "Reconnecting"}
           </span>
-          {mode === "demo" ? (
+          {demoAllowed ? (
             <Badge
               variant="outline"
               className="gap-1.5 bg-demo-foreground text-demo"
@@ -402,7 +840,7 @@ export default function App() {
               className="gap-1.5 bg-muted/50 text-muted-foreground"
             >
               <ShieldCheck className="size-3" />
-              {mode === "live"
+              {mode === "live" || tenantConfig?.production_mode
                 ? "Live workspace"
                 : loading
                   ? "Checking mode…"
@@ -422,6 +860,49 @@ export default function App() {
               ⌘K
             </kbd>
           </Button>
+
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  variant="outline"
+                  size="sm"
+                  aria-label="Account menu"
+                  className="gap-1.5"
+                />
+              }
+            >
+              <UserIcon className="size-3.5" />
+              <span className="hidden max-w-[140px] truncate lg:inline">
+                {user?.email || "Workspace"}
+              </span>
+              <ChevronDown className="size-3 text-muted-foreground" />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-48">
+              <DropdownMenuGroup>
+                <DropdownMenuLabel>
+                  {user?.email || tenant?.display_name || "Workspace"}
+                </DropdownMenuLabel>
+                <DropdownMenuItem onClick={() => onNavigatePath("/onboarding")}>
+                  <SlidersHorizontal className="size-4" />
+                  Onboarding
+                </DropdownMenuItem>
+                <DropdownMenuItem onClick={() => onNavigatePath("/settings")}>
+                  <SettingsIcon className="size-4" />
+                  Settings
+                </DropdownMenuItem>
+              </DropdownMenuGroup>
+              {onLogout && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem variant="destructive" onClick={onLogout}>
+                    <LogOut className="size-4" />
+                    Sign out
+                  </DropdownMenuItem>
+                </>
+              )}
+            </DropdownMenuContent>
+          </DropdownMenu>
         </div>
       </header>
       {error && (
@@ -493,7 +974,7 @@ export default function App() {
           />
         )}
         {view === "demo" &&
-          (mode === "demo" ? (
+          (demoAllowed ? (
             <DemoLab
               mode={mode}
               loading={demoLoading}
@@ -509,58 +990,76 @@ export default function App() {
 
       <CommandDialog open={commandOpen} onOpenChange={setCommandOpen}>
         <Command>
-          <CommandInput placeholder="Search tickets, jump to a view, or run a demo scenario…" />
+          <CommandInput placeholder="Search tickets, jump to a view, or manage workspace…" />
           <CommandList>
-          <CommandEmpty>No results.</CommandEmpty>
-          <CommandGroup heading="Go to">
-            <CommandItem onSelect={() => navigate("inbox")}>
-              <InboxIcon className="size-4" />
-              Inbox
-            </CommandItem>
-            <CommandItem onSelect={() => navigate("insights")}>
-              <BarChart3 className="size-4" />
-              Insights
-            </CommandItem>
-            {mode === "demo" && (
-              <CommandItem onSelect={() => navigate("demo")}>
-                <FlaskConical className="size-4" />
-                Demo lab
+            <CommandEmpty>No results.</CommandEmpty>
+            <CommandGroup heading="Go to">
+              <CommandItem onSelect={() => navigate("inbox")}>
+                <InboxIcon className="size-4" />
+                Inbox
               </CommandItem>
-            )}
-          </CommandGroup>
-          {environmentTickets.length > 0 && (
-            <CommandGroup heading="Tickets">
-              {environmentTickets.slice(0, 8).map((ticket) => (
-                <CommandItem
-                  key={ticket.ticket_id}
-                  value={`${ticket.ticket_id} ${ticket.customer_email} ${
-                    ticket.brief?.summary ?? ""
-                  } ${ticket.brief?.affected_service ?? ""}`}
-                  onSelect={() => {
-                    select(ticket.ticket_id);
-                    navigate("inbox");
-                  }}
-                >
-                  <span className="font-mono text-xs text-muted-foreground">
-                    {ticket.ticket_id}
-                  </span>
-                  <span className="truncate">
-                    {ticketTitle(ticket) || ticket.customer_email}
-                  </span>
-                </CommandItem>
-              ))}
-            </CommandGroup>
-          )}
-          {mode === "demo" && (
-            <CommandGroup heading="Demo scenarios">
-              {SCENARIOS.map(([key, label]) => (
-                <CommandItem key={key} onSelect={() => loadDemo(key)}>
+              <CommandItem onSelect={() => navigate("insights")}>
+                <BarChart3 className="size-4" />
+                Insights
+              </CommandItem>
+              {demoAllowed && (
+                <CommandItem onSelect={() => navigate("demo")}>
                   <FlaskConical className="size-4" />
-                  {label}
+                  Demo lab
                 </CommandItem>
-              ))}
-          </CommandGroup>
-        )}
+              )}
+              <CommandItem
+                onSelect={() => {
+                  setCommandOpen(false);
+                  onNavigatePath("/onboarding");
+                }}
+              >
+                <SlidersHorizontal className="size-4" />
+                Onboarding
+              </CommandItem>
+              <CommandItem
+                onSelect={() => {
+                  setCommandOpen(false);
+                  onNavigatePath("/settings");
+                }}
+              >
+                <SettingsIcon className="size-4" />
+                Settings
+              </CommandItem>
+            </CommandGroup>
+            {environmentTickets.length > 0 && (
+              <CommandGroup heading="Tickets">
+                {environmentTickets.slice(0, 8).map((ticket) => (
+                  <CommandItem
+                    key={ticket.ticket_id}
+                    value={`${ticket.ticket_id} ${ticket.customer_email} ${
+                      ticket.brief?.summary ?? ""
+                    } ${ticket.brief?.affected_service ?? ""}`}
+                    onSelect={() => {
+                      select(ticket.ticket_id);
+                      navigate("inbox");
+                    }}
+                  >
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {ticket.ticket_id}
+                    </span>
+                    <span className="truncate">
+                      {ticketTitle(ticket) || ticket.customer_email}
+                    </span>
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
+            {demoAllowed && (
+              <CommandGroup heading="Demo scenarios">
+                {SCENARIOS.map(([key, label]) => (
+                  <CommandItem key={key} onSelect={() => loadDemo(key)}>
+                    <FlaskConical className="size-4" />
+                    {label}
+                  </CommandItem>
+                ))}
+              </CommandGroup>
+            )}
           </CommandList>
         </Command>
       </CommandDialog>

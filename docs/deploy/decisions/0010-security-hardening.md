@@ -3,7 +3,7 @@
 ## Status
 
 Accepted for the controls implemented in issue #35.
-Authentication, tenant isolation, and secret scoping remain deferred to issues #34, #39, and #40.
+Follow-up authentication, tenant isolation, host gating, and secret scoping controls were subsequently completed in issues #34, #39, #40, and #41.
 
 ## Date
 
@@ -33,32 +33,32 @@ Do not expose the app publicly until authentication, tenant isolation, and per-t
 
 ## Threat model
 
-| Threat | Current control | Remaining work |
+| Threat | Control implemented | Remaining / ongoing work |
 |---|---|---|
-| Host header attack | Host allowlist | Dynamic custom domain validation in #39 |
-| Cross-site API access | No wildcard CORS and same-origin deployment | Cookie and CSRF work in #40 |
-| Forged webhook | HMAC plus local-only bypass gate | Per-tenant secret in #41 |
-| Data leak between tenants | Not implemented | #34 and #39 |
-| Unauthorized dashboard access | Not implemented | #40 |
-| Secret exposure in logs | Redaction and no body logging | Secret store in #41 |
-| Oversized request | Body limit | Edge limit in #36 |
-| Brute force | In-memory rate limit | Login lockout in #40 |
-| Dependency vulnerability | CI scans | Upgrade plan before launch |
+| Host header attack | Host allowlist and dynamic custom domain validation (#35, #39, #43) | Live TLS verification on Oracle (#36) |
+| Cross-site API access | No wildcard CORS, same-origin deployment, host-only cookies, CSRF checks (#35, #40) | Ongoing regression coverage |
+| Forged webhook | HMAC plus local-only bypass gate and per-tenant secrets (#35, #41, #42) | Live Intercom webhook test (#45) |
+| Data leak between tenants | Per-tenant SQLite DBs, host routing, tenant-scoped SSE (#34, #39) | Ongoing isolation tests |
+| Unauthorized dashboard access | Argon2id auth, opaque sessions, CSRF, email verification (#39, #40) | Post-launch TOTP/OIDC (#44) |
+| Secret exposure in logs | Redaction, no body logging, AES-256-GCM secret store (#35, #41) | Owner rotation of local `.env` keys (#35) |
+| Oversized request | App body limit and Caddy edge limit (#35, #36) | Live edge check (#36) |
+| Brute force | Rate limits, login lockout, daily signup cap, Turnstile (#35, #40) | Live monitoring (#45) |
+| Dependency vulnerability | CI scans and remediated lockfiles (#35) | Ongoing CI monitoring |
 
-## Audit baseline on 2026-12-19
+## Audit results on 2026-12-22
 
-These are measured findings, not guesses.
-They must be resolved or explicitly accepted before public launch.
+These are measured findings after the dependency remediation pass, replacing the 2026-12-19 baseline (43 Python vulnerabilities, 12 npm production vulnerabilities, and 1 medium / 2 low Bandit findings).
 
 | Check | Result |
 |---|---|
-| `pip-audit -r requirements.txt` | 43 known vulnerabilities in 7 packages, including Starlette, LangGraph, LangChain Core, python-dotenv, pytest, langsmith, and orjson |
-| `npm audit --omit=dev` | 12 vulnerabilities, including 4 critical, 1 high, and 7 moderate |
-| `bandit -r agents api coral db integrations models pipeline` | 0 high, 1 medium, 2 low |
+| `pip-audit -r requirements.txt` | 0 known vulnerabilities |
+| `pip-audit` on exported `uv.lock` | 0 known vulnerabilities |
+| `npm audit --omit=dev` | 0 vulnerabilities |
+| `npm audit` (including devDependencies) | 0 vulnerabilities |
+| `bandit -r agents api coral db integrations models pipeline` | 0 high, 0 medium, 6 low |
 
-The npm audit includes build tooling pulled through the `shadcn` package.
-Move build-only packages to dev dependencies and upgrade Vite and Vitest before production.
-The Python findings require a dependency upgrade pass and a regression test run.
+Build-only frontend packages (`shadcn` and `@tailwindcss/vite`) were moved to `devDependencies`, and Vite, Vitest, jsdom, and `@vitejs/plugin-react` were upgraded to clean releases.
+Python dependencies in `pyproject.toml`, `uv.lock`, and `requirements.txt` were upgraded and synchronized to eliminate all known vulnerabilities across FastAPI, Starlette, LangGraph, LangChain Core, LangSmith, python-dotenv, pytest, and transitive packages.
 
 ## Consequences
 
@@ -88,8 +88,8 @@ The Python findings require a dependency upgrade pass and a regression test run.
 - [x] `/ready` returns 503 when a dependency check fails.
 - [x] Secrets and emails are redacted from logs.
 - [x] Backend tests pass.
-- [ ] Dependency upgrades and a clean audit.
-- [ ] Authentication and tenant isolation.
+- [x] Dependency upgrades and a clean audit.
+- [x] Authentication and tenant isolation (completed in #34, #39, #40, and #41).
 
 ## Sources
 

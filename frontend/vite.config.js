@@ -28,6 +28,6 @@ export default defineConfig({
     environment: "jsdom",
     globals: true,
     setupFiles: ["./src/test-setup.js"],
-    poolOptions: { threads: { singleThread: true } },
+    maxWorkers: 1,
   },
 });

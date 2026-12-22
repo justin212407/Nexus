@@ -722,7 +722,8 @@ async def oidc_callback(
         clear_oidc_flow_cookie(response)
         return response
 
-    assert created_session is not None and resolved_user is not None
+    if created_session is None or resolved_user is None:
+        return _oidc_error_response(500, "Failed to establish OIDC session")
     response = JSONResponse(
         status_code=200,
         content={

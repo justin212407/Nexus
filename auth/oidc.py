@@ -432,20 +432,35 @@ async def _bounded_http_json(
                         "OIDC provider returned an unexpected redirect",
                         reason="unexpected_redirect",
                     )
-                async for chunk in response.aiter_bytes():
-                    if time.monotonic() > deadline:
-                        raise OidcVerificationError(
-                            "OIDC provider request timed out",
-                            status_code=504,
-                            reason="timeout",
-                        )
-                    total_bytes += len(chunk)
-                    if total_bytes > max_bytes:
+                content_encoding = (response.headers.get("content-encoding") or "").strip().lower()
+                if content_encoding and content_encoding != "identity":
+                    raise OidcVerificationError(
+                        "OIDC provider returned an unsupported compressed response",
+                        reason="unsupported_encoding",
+                    )
+                if hasattr(response, "_content"):
+                    preloaded = response._content
+                    if len(preloaded) > max_bytes:
                         raise OidcVerificationError(
                             "OIDC provider response exceeded maximum allowed size",
                             reason="response_too_large",
                         )
-                    chunks.append(chunk)
+                    chunks.append(preloaded)
+                else:
+                    async for chunk in response.aiter_raw():
+                        if time.monotonic() > deadline:
+                            raise OidcVerificationError(
+                                "OIDC provider request timed out",
+                                status_code=504,
+                                reason="timeout",
+                            )
+                        total_bytes += len(chunk)
+                        if total_bytes > max_bytes:
+                            raise OidcVerificationError(
+                                "OIDC provider response exceeded maximum allowed size",
+                                reason="response_too_large",
+                            )
+                        chunks.append(chunk)
                 status_code = response.status_code
     except OidcError:
         raise

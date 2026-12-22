@@ -293,13 +293,32 @@ async def run_pipeline(
                 )
 
                 brief = final_state.get("brief")
+                persisted_brief: dict | None = None
+                try:
+                    persisted_brief = db_ops.get_brief_by_ticket_id(ticket.ticket_id)
+                except Exception:
+                    persisted_brief = None
+
+                completed_brief = (
+                    persisted_brief
+                    if persisted_brief is not None
+                    else (brief.model_dump() if brief else None)
+                )
 
                 await _emit_sse(
                     {
                         "event": "synthesis_done",
                         "ticket_id": ticket.ticket_id,
-                        "confidence_pct": brief.confidence_pct if brief else 0,
-                        "root_cause": brief.root_cause if brief else "unknown",
+                        "confidence_pct": (
+                            completed_brief.get("confidence_pct", 0)
+                            if isinstance(completed_brief, dict)
+                            else 0
+                        ),
+                        "root_cause": (
+                            completed_brief.get("root_cause", "unknown")
+                            if isinstance(completed_brief, dict)
+                            else "unknown"
+                        ),
                     },
                     tenant_id,
                 )
@@ -309,7 +328,7 @@ async def run_pipeline(
                     {
                         "event": "completed",
                         "ticket_id": ticket.ticket_id,
-                        "brief": brief.model_dump() if brief else None,
+                        "brief": completed_brief,
                     },
                     tenant_id,
                 )
@@ -405,9 +424,21 @@ async def intercom_webhook(request: Request):
 
     try:
         item = payload["data"]["item"]
+        raw_ticket_id = item["id"]
+        if raw_ticket_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing required field: id",
+            )
+        cleaned_ticket_id = str(raw_ticket_id).strip()
+        if not cleaned_ticket_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing required field: id",
+            )
 
         ticket = TicketContext(
-            ticket_id=str(item["id"]),
+            ticket_id=cleaned_ticket_id,
             customer_email=item["user"]["email"],
             message_body=item["conversation_message"]["body"],
             created_at=datetime.datetime.fromisoformat(item["created_at"]),
@@ -417,6 +448,8 @@ async def intercom_webhook(request: Request):
                 for tag in (item.get("tags") or {}).get("tags", [])
             ],
         )
+    except HTTPException:
+        raise
     except (KeyError, TypeError, ValueError) as e:
         raise HTTPException(
             status_code=400,

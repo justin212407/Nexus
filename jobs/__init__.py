@@ -11,6 +11,7 @@ from jobs.queue import (
     get_job_by_ticket,
     list_jobs,
     recover_expired_leases,
+    release_cancelled_job,
     ticket_from_job_payload,
     ticket_to_job_payload,
 )
@@ -29,6 +30,7 @@ __all__ = [
     "job_worker",
     "list_jobs",
     "recover_expired_leases",
+    "release_cancelled_job",
     "ticket_from_job_payload",
     "ticket_to_job_payload",
 ]

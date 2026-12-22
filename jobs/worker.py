@@ -16,9 +16,11 @@ from jobs.queue import (
     JobRecord,
     claim_next_job,
     complete_job,
+    extend_lease,
     fail_job,
     get_job,
     recover_expired_leases,
+    release_cancelled_job,
     ticket_from_job_payload,
 )
 from tenants.context import tenant_context
@@ -37,6 +39,7 @@ class JobWorker:
         max_concurrency: int | None = None,
         poll_interval_seconds: float | None = None,
         lease_seconds: int | None = None,
+        lease_renew_interval_seconds: float | None = None,
         backoff_base_seconds: float | None = None,
         executor: Callable[[JobRecord], Awaitable[None]] | None = None,
     ) -> None:
@@ -44,6 +47,7 @@ class JobWorker:
         self._max_concurrency_override = max_concurrency
         self._poll_interval_override = poll_interval_seconds
         self._lease_seconds_override = lease_seconds
+        self._lease_renew_interval_override = lease_renew_interval_seconds
         self._backoff_base_override = backoff_base_seconds
         self._executor = executor
 
@@ -290,6 +294,82 @@ class JobWorker:
             raise_on_error=True,
         )
 
+    def _resolved_lease_renew_interval(self) -> float:
+        if self._lease_renew_interval_override is not None:
+            return max(0.01, float(self._lease_renew_interval_override))
+        return max(0.05, self._resolved_lease_seconds() / 3.0)
+
+    async def _lease_heartbeat(self, job: JobRecord) -> None:
+        interval = self._resolved_lease_renew_interval()
+        lease_seconds = self._resolved_lease_seconds()
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                renewed = extend_lease(
+                    job.id,
+                    self.worker_id,
+                    expected_attempts=job.attempts,
+                    lease_seconds=lease_seconds,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "job_lease_renew_error worker_id=%s job_id=%s attempts=%s error=%s",
+                    self.worker_id,
+                    job.id,
+                    job.attempts,
+                    type(exc).__name__,
+                )
+                continue
+
+            if not renewed:
+                logger.warning(
+                    "job_lease_renew_lost worker_id=%s job_id=%s attempts=%s",
+                    self.worker_id,
+                    job.id,
+                    job.attempts,
+                )
+                return
+
+    async def _complete_job_with_retries(
+        self,
+        job: JobRecord,
+        *,
+        now: datetime.datetime | None = None,
+    ) -> None:
+        max_bookkeeping_attempts = 3
+        for attempt in range(max_bookkeeping_attempts):
+            try:
+                complete_job(
+                    job.id,
+                    worker_id=self.worker_id,
+                    expected_attempts=job.attempts,
+                    now=now,
+                )
+                return
+            except sqlite3.OperationalError as exc:
+                if attempt < max_bookkeeping_attempts - 1:
+                    await asyncio.sleep(0.05 * (attempt + 1))
+                    continue
+                logger.error(
+                    "job_complete_bookkeeping_failed worker_id=%s job_id=%s tenant_id=%s ticket_id=%s error=%s",
+                    self.worker_id,
+                    job.id,
+                    job.tenant_id,
+                    job.ticket_id,
+                    type(exc).__name__,
+                )
+                return
+            except Exception as exc:
+                logger.error(
+                    "job_complete_bookkeeping_failed worker_id=%s job_id=%s tenant_id=%s ticket_id=%s error=%s",
+                    self.worker_id,
+                    job.id,
+                    job.tenant_id,
+                    job.ticket_id,
+                    type(exc).__name__,
+                )
+                return
+
     async def _execute_job(
         self,
         job: JobRecord,
@@ -297,53 +377,82 @@ class JobWorker:
         now: datetime.datetime | None = None,
     ) -> None:
         self._in_flight += 1
+        heartbeat_task = asyncio.create_task(
+            self._lease_heartbeat(job),
+            name=f"nexus-lease-heartbeat-{job.id}",
+        )
+        pipeline_succeeded = False
         try:
-            if self._executor is not None:
-                with tenant_context(job.tenant_id):
-                    await self._executor(job)
-            else:
-                await self._default_execute_job(job)
-
-            complete_job(job.id, now=now)
-            logger.info(
-                "job_completed worker_id=%s job_id=%s tenant_id=%s ticket_id=%s attempts=%s",
-                self.worker_id,
-                job.id,
-                job.tenant_id,
-                job.ticket_id,
-                job.attempts,
-            )
-        except Exception as exc:
-            safe_error = redact_secret_value(str(exc) or type(exc).__name__)
-            if not getattr(exc, "sse_emitted", False):
+            try:
+                if self._executor is not None:
+                    with tenant_context(job.tenant_id):
+                        await self._executor(job)
+                else:
+                    await self._default_execute_job(job)
+                pipeline_succeeded = True
+            except asyncio.CancelledError:
                 try:
-                    await broadcast(
-                        {
-                            "event": "error",
-                            "ticket_id": job.ticket_id,
-                            "message": safe_error,
-                        },
-                        tenant_id=job.tenant_id,
+                    release_cancelled_job(
+                        job.id,
+                        worker_id=self.worker_id,
+                        expected_attempts=job.attempts,
+                        now=now,
                     )
-                except Exception:
-                    pass
+                except Exception as rel_exc:
+                    logger.warning(
+                        "job_cancel_release_failed worker_id=%s job_id=%s error=%s",
+                        self.worker_id,
+                        job.id,
+                        type(rel_exc).__name__,
+                    )
+                raise
+            except Exception as exc:
+                safe_error = redact_secret_value(str(exc) or type(exc).__name__)
+                if not getattr(exc, "sse_emitted", False):
+                    try:
+                        await broadcast(
+                            {
+                                "event": "error",
+                                "ticket_id": job.ticket_id,
+                                "message": safe_error,
+                            },
+                            tenant_id=job.tenant_id,
+                        )
+                    except Exception:
+                        pass
 
-            updated = fail_job(
-                job.id,
-                safe_error,
-                backoff_base_seconds=self._resolved_backoff_base(),
-                now=now,
-            )
-            logger.warning(
-                "job_failed worker_id=%s job_id=%s tenant_id=%s ticket_id=%s attempts=%s/%s next_status=%s",
-                self.worker_id,
-                job.id,
-                job.tenant_id,
-                job.ticket_id,
-                updated.attempts,
-                updated.max_attempts,
-                updated.status,
-            )
+                updated = fail_job(
+                    job.id,
+                    safe_error,
+                    worker_id=self.worker_id,
+                    expected_attempts=job.attempts,
+                    backoff_base_seconds=self._resolved_backoff_base(),
+                    now=now,
+                )
+                logger.warning(
+                    "job_failed worker_id=%s job_id=%s tenant_id=%s ticket_id=%s attempts=%s/%s next_status=%s",
+                    self.worker_id,
+                    job.id,
+                    job.tenant_id,
+                    job.ticket_id,
+                    updated.attempts,
+                    updated.max_attempts,
+                    updated.status,
+                )
+            finally:
+                heartbeat_task.cancel()
+                await asyncio.gather(heartbeat_task, return_exceptions=True)
+
+            if pipeline_succeeded:
+                await self._complete_job_with_retries(job, now=now)
+                logger.info(
+                    "job_completed worker_id=%s job_id=%s tenant_id=%s ticket_id=%s attempts=%s",
+                    self.worker_id,
+                    job.id,
+                    job.tenant_id,
+                    job.ticket_id,
+                    job.attempts,
+                )
         finally:
             self._in_flight -= 1
 

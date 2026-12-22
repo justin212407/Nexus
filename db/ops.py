@@ -19,6 +19,18 @@ def ticket_exists(ticket_id: str) -> bool:
     return row is not None
 
 
+def get_brief_by_ticket_id(ticket_id: str) -> dict | None:
+    """Return the persisted TechnicalBrief payload dict for ticket_id, or None."""
+    with get_session() as db:
+        row = db.execute(
+            "SELECT brief_json FROM incidents WHERE ticket_id = ? LIMIT 1",
+            (ticket_id,),
+        ).fetchone()
+    if row is None or not row["brief_json"]:
+        return None
+    return json.loads(row["brief_json"])
+
+
 def save_brief(ticket, brief) -> None:
     """
     Persists a processed TechnicalBrief to SQLite.

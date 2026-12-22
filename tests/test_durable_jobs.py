@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import sqlite3
 import threading
 import time
 from types import SimpleNamespace
@@ -23,14 +24,18 @@ from coral import client as coral_client
 from db import ops as db_ops
 from db.control import get_control_session
 from db.session import init_db
+from jobs import worker as worker_module
 from jobs.queue import (
     claim_next_job,
+    complete_job,
     enqueue_job,
+    extend_lease,
     fail_job,
     get_job,
     get_job_by_ticket,
     list_jobs,
     recover_expired_leases,
+    release_cancelled_job,
     ticket_to_job_payload,
 )
 from jobs.worker import JobWorker
@@ -917,3 +922,430 @@ def test_lifespan_worker_end_to_end_and_ready_health_check(
         assert disabled_ready.json()["checks"]["worker"]["ok"] is True
         assert disabled_ready.json()["checks"]["worker"]["detail"] == "disabled"
         assert disabled_ready.json()["checks"]["worker"]["running"] is False
+
+
+def test_stale_attempt_fencing_blocks_clobbering_even_for_same_worker(durable_mt_env):
+    tenant_a, _ = create_tenant("fenceco", "Fence Co")
+    t0 = datetime.datetime(2026, 6, 1, 10, 0, 0, tzinfo=datetime.timezone.utc)
+    job, _ = enqueue_job(
+        tenant_a.id,
+        "tkt-fence-1",
+        {"ticket_id": "tkt-fence-1"},
+        max_attempts=3,
+        now=t0,
+    )
+
+    # Attempt 1 claimed by worker-1, then expires and is reclaimed by the SAME worker-1 as attempt 2.
+    attempt_1 = claim_next_job("worker-1", lease_seconds=10, now=t0)
+    assert attempt_1 is not None
+    assert attempt_1.attempts == 1
+
+    t1 = t0 + datetime.timedelta(seconds=20)
+    assert recover_expired_leases(now=t1) == 1
+
+    attempt_2 = claim_next_job("worker-1", lease_seconds=30, now=t1)
+    assert attempt_2 is not None
+    assert attempt_2.attempts == 2
+    assert attempt_2.lease_owner == "worker-1"
+
+    # Stale attempt 1 cannot extend, fail, or complete attempt 2's running lease.
+    assert (
+        extend_lease(
+            job.id,
+            "worker-1",
+            expected_attempts=1,
+            lease_seconds=60,
+            now=t1 + datetime.timedelta(seconds=5),
+        )
+        is False
+    )
+    after_stale_fail = fail_job(
+        job.id,
+        "stale attempt 1 failed",
+        worker_id="worker-1",
+        expected_attempts=1,
+        now=t1 + datetime.timedelta(seconds=5),
+    )
+    assert after_stale_fail.status == "running"
+    assert after_stale_fail.attempts == 2
+    assert after_stale_fail.lease_owner == "worker-1"
+
+    after_stale_complete = complete_job(
+        job.id,
+        worker_id="worker-1",
+        expected_attempts=1,
+        now=t1 + datetime.timedelta(seconds=5),
+    )
+    assert after_stale_complete is not None
+    assert after_stale_complete.status == "running"
+    assert after_stale_complete.attempts == 2
+
+    # Wrong worker_id is also fenced out for attempt 2.
+    after_wrong_owner = complete_job(
+        job.id,
+        worker_id="worker-other",
+        expected_attempts=2,
+        now=t1 + datetime.timedelta(seconds=6),
+    )
+    assert after_wrong_owner is not None
+    assert after_wrong_owner.status == "running"
+
+    # Legitimate attempt 2 completion succeeds.
+    done = complete_job(
+        job.id,
+        worker_id="worker-1",
+        expected_attempts=2,
+        now=t1 + datetime.timedelta(seconds=7),
+    )
+    assert done is not None
+    assert done.status == "completed"
+    assert done.attempts == 2
+
+    # Stale attempt 1 fail_job cannot overwrite a completed job either.
+    still_done = fail_job(
+        job.id,
+        "late failure from attempt 1",
+        worker_id="worker-1",
+        expected_attempts=1,
+        now=t1 + datetime.timedelta(seconds=8),
+    )
+    assert still_done.status == "completed"
+    assert still_done.last_error is None
+
+
+@pytest.mark.asyncio
+async def test_periodic_lease_renewal_keeps_lease_fresh_during_slow_executor(
+    durable_mt_env,
+):
+    tenant_a, _ = create_tenant("renewco", "Renew Co")
+    job, _ = enqueue_job(
+        tenant_a.id,
+        "tkt-renew-1",
+        {"ticket_id": "tkt-renew-1"},
+    )
+
+    observed_expiries: list[str] = []
+
+    async def slow_executor(claimed_job):
+        first_row = get_job(claimed_job.id)
+        assert first_row is not None and first_row.lease_expires_at is not None
+        observed_expiries.append(first_row.lease_expires_at)
+        await asyncio.sleep(0.12)
+        second_row = get_job(claimed_job.id)
+        assert second_row is not None and second_row.lease_expires_at is not None
+        observed_expiries.append(second_row.lease_expires_at)
+
+    worker = JobWorker(
+        worker_id="renew-worker",
+        lease_seconds=2,
+        lease_renew_interval_seconds=0.03,
+        executor=slow_executor,
+    )
+    final = await worker.process_one_job()
+    assert final is not None
+    assert final.status == "completed"
+    assert len(observed_expiries) == 2
+    assert observed_expiries[1] > observed_expiries[0]
+
+
+@pytest.mark.asyncio
+async def test_transient_complete_job_failure_retries_without_rerunning_pipeline_or_error_sse(
+    durable_mt_env,
+    monkeypatch,
+):
+    tenant_a, _ = create_tenant("bookkeep", "Bookkeep Co")
+    gen_a = stream.event_generator(tenant_id=tenant_a.id)
+    assert await gen_a.__anext__() == ": connected\n\n"
+
+    job, _ = enqueue_job(
+        tenant_a.id,
+        "tkt-bookkeep-1",
+        {"ticket_id": "tkt-bookkeep-1"},
+        max_attempts=3,
+    )
+
+    pipeline_runs = 0
+
+    async def ok_executor(claimed_job):
+        nonlocal pipeline_runs
+        pipeline_runs += 1
+
+    real_complete_job = worker_module.complete_job
+    complete_calls = 0
+
+    def flaky_complete_job(*args, **kwargs):
+        nonlocal complete_calls
+        complete_calls += 1
+        if complete_calls < 3:
+            raise sqlite3.OperationalError("database is locked")
+        return real_complete_job(*args, **kwargs)
+
+    fail_calls = 0
+    real_fail_job = worker_module.fail_job
+
+    def spy_fail_job(*args, **kwargs):
+        nonlocal fail_calls
+        fail_calls += 1
+        return real_fail_job(*args, **kwargs)
+
+    monkeypatch.setattr(worker_module, "complete_job", flaky_complete_job)
+    monkeypatch.setattr(worker_module, "fail_job", spy_fail_job)
+
+    worker = JobWorker(worker_id="bookkeep-worker", executor=ok_executor)
+    result = await worker.process_one_job()
+
+    assert result is not None
+    assert result.status == "completed"
+    assert pipeline_runs == 1
+    assert complete_calls == 3
+    assert fail_calls == 0
+    for q in stream.subscribers_by_tenant[tenant_a.id]:
+        assert q.empty()
+
+    await gen_a.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_error_releases_job_lease_immediately(durable_mt_env):
+    tenant_a, _ = create_tenant("cancelco", "Cancel Co")
+    job, _ = enqueue_job(
+        tenant_a.id,
+        "tkt-cancel-1",
+        {"ticket_id": "tkt-cancel-1"},
+        max_attempts=2,
+    )
+
+    started = asyncio.Event()
+
+    async def blocking_executor(claimed_job):
+        started.set()
+        await asyncio.sleep(30.0)
+
+    worker = JobWorker(
+        worker_id="cancel-worker",
+        lease_seconds=120,
+        executor=blocking_executor,
+    )
+    run_task = asyncio.create_task(worker.process_one_job())
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    running_row = get_job(job.id)
+    assert running_row is not None
+    assert running_row.status == "running"
+    assert running_row.attempts == 1
+    assert running_row.lease_owner == "cancel-worker"
+
+    run_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await run_task
+
+    # Lease must be released immediately without waiting for the 120s lease expiry
+    # and without consuming a retry attempt.
+    released = get_job(job.id)
+    assert released is not None
+    assert released.status == "queued"
+    assert released.attempts == 0
+    assert released.lease_owner is None
+    assert released.lease_expires_at is None
+    assert released.last_error == "Cancelled during worker shutdown"
+
+    # Another worker can reclaim it immediately.
+    reclaimed = claim_next_job("replacement-worker")
+    assert reclaimed is not None
+    assert reclaimed.id == job.id
+    assert reclaimed.attempts == 1
+
+
+def test_webhook_rejects_whitespace_and_null_ticket_id_and_trims_valid_id(
+    durable_mt_env,
+):
+    tenant_a, _ = create_tenant("trimco", "Trim Co")
+    save_tenant_secret(tenant_a.id, "intercom_webhook", "whsec_trim_secret")
+    app = create_app()
+    client = TestClient(app, base_url="https://trimco.example.com")
+
+    for bad_id in ("   ", "", None):
+        payload = {
+            "data": {
+                "item": {
+                    "id": bad_id,
+                    "user": {"email": "u@trimco.test"},
+                    "conversation_message": {"body": "Help"},
+                    "created_at": "2026-05-10T14:38:00+00:00",
+                    "tags": {"tags": []},
+                }
+            }
+        }
+        raw = json.dumps(payload).encode("utf-8")
+        resp = client.post(
+            "/webhook/intercom",
+            content=raw,
+            headers={"X-Hub-Signature-256": _sign(raw, "whsec_trim_secret")},
+        )
+        assert resp.status_code == 400
+        assert resp.json()["detail"] == "Missing required field: id"
+
+    assert list_jobs() == []
+
+    # Padded non-empty ticket_id is trimmed consistently across response and durable job.
+    padded_raw = _intercom_payload("  tkt-trimmed-42  ")
+    ok_resp = client.post(
+        "/webhook/intercom",
+        content=padded_raw,
+        headers={"X-Hub-Signature-256": _sign(padded_raw, "whsec_trim_secret")},
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["ticket_id"] == "tkt-trimmed-42"
+    stored = get_job_by_ticket(tenant_a.id, "tkt-trimmed-42")
+    assert stored is not None
+    assert stored.ticket_id == "tkt-trimmed-42"
+    assert stored.payload["ticket_id"] == "tkt-trimmed-42"
+
+
+@pytest.mark.asyncio
+async def test_recovered_rerun_emits_canonical_persisted_brief_in_completed_sse(
+    durable_mt_env,
+    monkeypatch,
+):
+    tenant_a, _ = create_tenant("canonco", "Canon Co")
+    gen_a = stream.event_generator(tenant_id=tenant_a.id)
+    assert await gen_a.__anext__() == ": connected\n\n"
+
+    ticket = TicketContext(
+        ticket_id="tkt-canon-1",
+        customer_email="user@canonco.test",
+        message_body="Checkout timeout",
+        created_at=datetime.datetime(2026, 5, 10, 14, 0, 0, tzinfo=datetime.timezone.utc),
+        priority="urgent",
+        tags=[],
+    )
+    persisted_brief = _make_brief(
+        service="OriginalPersistedService",
+        summary="Original persisted summary from attempt 1",
+        confidence=95,
+    )
+    rerun_brief = _make_brief(
+        service="DifferentRerunService",
+        summary="Different summary produced by attempt 2",
+        confidence=71,
+    )
+
+    # Attempt 1 already persisted the canonical brief before crashing.
+    with tenant_context(tenant_a.id):
+        db_ops.save_brief(ticket, persisted_brief)
+
+    async def fake_rerun_ainvoke(payload):
+        # Attempt 2 calls save_brief (INSERT OR IGNORE keeps persisted_brief) and returns rerun_brief.
+        db_ops.save_brief(payload["ticket"], rerun_brief)
+        return {
+            "result_set": [{"sentry_issue_id": "CANON-1"}],
+            "sentry_signal": SimpleNamespace(found=True),
+            "slack_signal": SimpleNamespace(found=False),
+            "deploy_signal": SimpleNamespace(found=False),
+            "linear_signal": SimpleNamespace(found=False),
+            "brief": rerun_brief,
+        }
+
+    monkeypatch.setattr(webhook, "nexus_graph", SimpleNamespace(ainvoke=fake_rerun_ainvoke))
+    await webhook.run_pipeline(ticket, tenant_id=tenant_a.id)
+
+    events = []
+    for _ in range(6):
+        raw = await asyncio.wait_for(gen_a.__anext__(), timeout=1.0)
+        events.append(json.loads(raw.removeprefix("data: ").strip()))
+
+    assert events[-2]["event"] == "synthesis_done"
+    assert events[-2]["confidence_pct"] == 95
+    assert events[-1]["event"] == "completed"
+    assert events[-1]["brief"]["affected_service"] == "OriginalPersistedService"
+    assert events[-1]["brief"]["summary"] == "Original persisted summary from attempt 1"
+
+    await gen_a.aclose()
+
+
+@pytest.mark.asyncio
+async def test_coral_query_async_empty_backoff_delays_and_cancellation_reaps_process(
+    monkeypatch,
+):
+    monkeypatch.setattr(settings, "DEMO_MODE", False)
+
+    # 1. Empty backoff_delays=() retries on timeout without raising IndexError.
+    timeout_procs: list[object] = []
+
+    class TimeoutThenOkProc:
+        def __init__(self, should_timeout: bool):
+            self._should_timeout = should_timeout
+            self.returncode = None
+            self.killed = False
+            self.waited = False
+
+        async def communicate(self):
+            if self._should_timeout:
+                await asyncio.sleep(5.0)
+            self.returncode = 0
+            return json.dumps([{"ok": "empty_backoff"}]).encode("utf-8"), b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self):
+            self.waited = True
+            return self.returncode
+
+    async def fake_timeout_exec(*cmd, **kwargs):
+        proc = TimeoutThenOkProc(should_timeout=len(timeout_procs) == 0)
+        timeout_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_timeout_exec)
+    res = await coral_client.coral_query_async(
+        "SELECT 1",
+        timeout=0.02,
+        max_attempts=2,
+        backoff_delays=(),
+    )
+    assert res == [{"ok": "empty_backoff"}]
+    assert len(timeout_procs) == 2
+    assert timeout_procs[0].killed is True
+    assert timeout_procs[0].waited is True
+
+    # 2. Cancellation kills and reaps the child subprocess before re-raising CancelledError.
+    started = asyncio.Event()
+    cancel_procs: list[object] = []
+
+    class HangingCancelProc:
+        def __init__(self):
+            self.returncode = None
+            self.killed = False
+            self.waited = False
+
+        async def communicate(self):
+            started.set()
+            await asyncio.sleep(30.0)
+            return b"[]", b""
+
+        def kill(self):
+            self.killed = True
+            self.returncode = -9
+
+        async def wait(self):
+            self.waited = True
+            return self.returncode
+
+    async def fake_cancel_exec(*cmd, **kwargs):
+        proc = HangingCancelProc()
+        cancel_procs.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_cancel_exec)
+    task = asyncio.create_task(coral_client.coral_query_async("SELECT 2", timeout=30.0))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert len(cancel_procs) == 1
+    assert cancel_procs[0].killed is True
+    assert cancel_procs[0].waited is True

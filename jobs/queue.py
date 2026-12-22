@@ -297,10 +297,15 @@ def extend_lease(
     job_id: str,
     worker_id: str,
     *,
+    expected_attempts: int | None = None,
     lease_seconds: int | None = None,
     now: datetime.datetime | None = None,
 ) -> bool:
-    """Extend the lease for a currently running job owned by ``worker_id``."""
+    """Extend the lease for a currently running job owned by ``worker_id``.
+
+    When ``expected_attempts`` is supplied, fences the update to that exact
+    attempt generation so a stale run cannot extend a reclaimed lease.
+    """
     if not control_database_path().exists():
         return False
 
@@ -314,13 +319,55 @@ def extend_lease(
         now_dt + datetime.timedelta(seconds=effective_lease)
     )
 
+    where_clauses = ["id = ?", "status = 'running'", "lease_owner = ?"]
+    params: list[Any] = [lease_expires_str, now_str, job_id, worker_id]
+    if expected_attempts is not None:
+        where_clauses.append("attempts = ?")
+        params.append(int(expected_attempts))
+
+    with get_control_session(immediate=True) as conn:
+        cursor = conn.execute(
+            f"""UPDATE jobs
+                SET lease_expires_at = ?,
+                    updated_at = ?
+                WHERE {' AND '.join(where_clauses)}""",
+            tuple(params),
+        )
+        return cursor.rowcount > 0
+
+
+def release_cancelled_job(
+    job_id: str,
+    *,
+    worker_id: str,
+    expected_attempts: int,
+    now: datetime.datetime | None = None,
+) -> bool:
+    """Immediately release a running job's lease on graceful worker shutdown.
+
+    Fenced on ``(status='running', lease_owner=worker_id, attempts=expected_attempts)``
+    and restores ``attempts`` by 1 (clamped at 0) so shutdown cancellation does not
+    consume a retry attempt or wait for lease expiry.
+    """
+    if not control_database_path().exists():
+        return False
+
+    now_str = _format_utc(_utc_now(now))
     with get_control_session(immediate=True) as conn:
         cursor = conn.execute(
             """UPDATE jobs
-               SET lease_expires_at = ?,
+               SET status = 'queued',
+                   attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+                   lease_owner = NULL,
+                   lease_expires_at = NULL,
+                   next_run_at = ?,
+                   last_error = 'Cancelled during worker shutdown',
                    updated_at = ?
-               WHERE id = ? AND status = 'running' AND lease_owner = ?""",
-            (lease_expires_str, now_str, job_id, worker_id),
+               WHERE id = ?
+                 AND status = 'running'
+                 AND lease_owner = ?
+                 AND attempts = ?""",
+            (now_str, now_str, job_id, worker_id, int(expected_attempts)),
         )
         return cursor.rowcount > 0
 
@@ -378,22 +425,40 @@ def recover_expired_leases(*, now: datetime.datetime | None = None) -> int:
 def complete_job(
     job_id: str,
     *,
+    worker_id: str | None = None,
+    expected_attempts: int | None = None,
     now: datetime.datetime | None = None,
 ) -> JobRecord | None:
-    """Mark a job completed and clear its active lease."""
+    """Mark a job completed and clear its active lease.
+
+    When ``worker_id`` or ``expected_attempts`` is supplied, the update is strictly
+    fenced to ``status = 'running'`` and matching owner/attempt generation so stale
+    attempts cannot overwrite a newer claim or completion.
+    """
     now_str = _format_utc(_utc_now(now))
+    where_clauses = ["id = ?"]
+    params: list[Any] = [now_str, now_str, job_id]
+    if worker_id is not None or expected_attempts is not None:
+        where_clauses.append("status = 'running'")
+    if worker_id is not None:
+        where_clauses.append("lease_owner = ?")
+        params.append(worker_id)
+    if expected_attempts is not None:
+        where_clauses.append("attempts = ?")
+        params.append(int(expected_attempts))
+
     with get_control_session(immediate=True) as conn:
         conn.execute(
-            """UPDATE jobs
-               SET status = 'completed',
-                   lease_owner = NULL,
-                   lease_expires_at = NULL,
-                   next_run_at = NULL,
-                   last_error = NULL,
-                   completed_at = ?,
-                   updated_at = ?
-               WHERE id = ?""",
-            (now_str, now_str, job_id),
+            f"""UPDATE jobs
+                SET status = 'completed',
+                    lease_owner = NULL,
+                    lease_expires_at = NULL,
+                    next_run_at = NULL,
+                    last_error = NULL,
+                    completed_at = ?,
+                    updated_at = ?
+                WHERE {' AND '.join(where_clauses)}""",
+            tuple(params),
         )
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
         return _row_to_job(row) if row is not None else None
@@ -403,11 +468,18 @@ def fail_job(
     job_id: str,
     error_message: str,
     *,
+    worker_id: str | None = None,
+    expected_attempts: int | None = None,
     backoff_base_seconds: float | None = None,
     extra_secrets: tuple[str, ...] = (),
     now: datetime.datetime | None = None,
 ) -> JobRecord:
-    """Record a redacted job failure and either schedule exponential backoff or fail permanently."""
+    """Record a redacted job failure and either schedule exponential backoff or fail permanently.
+
+    When ``worker_id`` or ``expected_attempts`` is supplied, the update is strictly
+    fenced to ``status = 'running'`` and matching owner/attempt generation so stale
+    attempts leave the current row untouched.
+    """
     safe_error = _sanitize_error(error_message, *extra_secrets)
     base = max(
         0.0,
@@ -422,14 +494,39 @@ def fail_job(
 
     with get_control_session(immediate=True) as conn:
         existing = conn.execute(
-            "SELECT attempts, max_attempts FROM jobs WHERE id = ?",
+            "SELECT * FROM jobs WHERE id = ?",
             (job_id,),
         ).fetchone()
         if existing is None:
             raise KeyError(f"Job not found: {job_id}")
 
+        fenced = worker_id is not None or expected_attempts is not None
+        if fenced:
+            if existing["status"] != "running":
+                return _row_to_job(existing)
+            if worker_id is not None and existing["lease_owner"] != worker_id:
+                return _row_to_job(existing)
+            if (
+                expected_attempts is not None
+                and int(existing["attempts"]) != int(expected_attempts)
+            ):
+                return _row_to_job(existing)
+
         attempts = int(existing["attempts"])
         max_attempts = int(existing["max_attempts"])
+
+        where_clauses = ["id = ?"]
+        where_params: list[Any] = [job_id]
+        if fenced:
+            where_clauses.append("status = 'running'")
+            if worker_id is not None:
+                where_clauses.append("lease_owner = ?")
+                where_params.append(worker_id)
+            if expected_attempts is not None:
+                where_clauses.append("attempts = ?")
+                where_params.append(int(expected_attempts))
+
+        where_sql = " AND ".join(where_clauses)
 
         if attempts < max_attempts:
             delay_seconds = base * (2 ** max(0, attempts - 1))
@@ -437,27 +534,27 @@ def fail_job(
                 now_dt + datetime.timedelta(seconds=delay_seconds)
             )
             conn.execute(
-                """UPDATE jobs
-                   SET status = 'queued',
-                       lease_owner = NULL,
-                       lease_expires_at = NULL,
-                       next_run_at = ?,
-                       last_error = ?,
-                       updated_at = ?
-                   WHERE id = ?""",
-                (next_run_str, safe_error, now_str, job_id),
+                f"""UPDATE jobs
+                    SET status = 'queued',
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        next_run_at = ?,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE {where_sql}""",
+                (next_run_str, safe_error, now_str, *where_params),
             )
         else:
             conn.execute(
-                """UPDATE jobs
-                   SET status = 'failed',
-                       lease_owner = NULL,
-                       lease_expires_at = NULL,
-                       next_run_at = NULL,
-                       last_error = ?,
-                       updated_at = ?
-                   WHERE id = ?""",
-                (safe_error, now_str, job_id),
+                f"""UPDATE jobs
+                    SET status = 'failed',
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        next_run_at = NULL,
+                        last_error = ?,
+                        updated_at = ?
+                    WHERE {where_sql}""",
+                (safe_error, now_str, *where_params),
             )
 
         updated = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()

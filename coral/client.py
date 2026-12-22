@@ -147,10 +147,21 @@ async def coral_query_async(
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
-                stdout_bytes, stderr_bytes = await asyncio.wait_for(
-                    proc.communicate(),
-                    timeout=timeout,
-                )
+                try:
+                    stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                        proc.communicate(),
+                        timeout=timeout,
+                    )
+                except asyncio.CancelledError:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                    raise
+                except asyncio.TimeoutError:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                    raise
 
             stdout_text = stdout_bytes.decode("utf-8", errors="replace")
             stderr_text = stderr_bytes.decode("utf-8", errors="replace")
@@ -161,10 +172,6 @@ async def coral_query_async(
             return json.loads(stdout_text.strip())
 
         except asyncio.TimeoutError as exc:
-            if proc is not None and proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-
             logger.warning(
                 "Coral async query timeout on attempt %s/%s",
                 attempt + 1,
@@ -172,11 +179,12 @@ async def coral_query_async(
             )
             if attempt < attempts - 1:
                 delay = (
-                    backoff_delays[attempt]
-                    if attempt < len(backoff_delays)
-                    else backoff_delays[-1]
+                    backoff_delays[min(attempt, len(backoff_delays) - 1)]
+                    if backoff_delays
+                    else 0.0
                 )
-                await asyncio.sleep(delay)
+                if delay > 0:
+                    await asyncio.sleep(delay)
             else:
                 raise RuntimeError(
                     "Coral query timeout after retries. "

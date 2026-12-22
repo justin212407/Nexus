@@ -155,6 +155,7 @@ def test_encryption_roundtrip_all_providers_and_ciphertext_opaque_in_sqlite(secr
         "sentry": "sntrys_supersecret_sentry_token_778",
         "github": "github_pat_11ABCDEF_secret_github_token_554",
         "intercom_webhook": "whsec_very_long_intercom_hmac_signing_key_889",
+        "slack": "slack-bot-test-token-1234567890-roundtrip",
     }
     assert set(provider_values.keys()) == set(SUPPORTED_SECRET_PROVIDERS)
 
@@ -653,7 +654,11 @@ def test_onboarding_validation_all_providers_accepts_valid_and_rejects_invalid(
     assert status_body["settings"]["sentry_org"] == "acme-org"
     assert status_body["settings"]["github_repo"] == "acme-org/nexus-app"
     assert status_body["settings"]["intercom_workspace_id"] == "ws_acme_42"
-    assert all(item["configured"] for item in status_body["providers"])
+    assert all(
+        item["configured"]
+        for item in status_body["providers"]
+        if item["provider"] != "slack"
+    )
 
     # Verify audit log entries exist and NO secret or master key leaked anywhere.
     with get_control_session() as conn:

@@ -18,13 +18,18 @@ from integrations.providers import (
     check_tenant_sources_health,
     load_tenant_config,
 )
-from jobs.queue import enqueue_job, ticket_to_job_payload
+from jobs.queue import enqueue_job, get_job_by_ticket, ticket_to_job_payload
 from jobs.worker import job_worker
 from models.ticket import TicketContext
 from pipeline.graph import nexus_graph
 from pipeline.state import TenantConfig
 from tenants.context import get_current_tenant, tenant_context
 from tenants.errors import TenantError, TenantNotFoundError, TenantStatusError
+from tenants.quotas import (
+    TenantQuotaExceededError,
+    check_and_record_webhook_quota,
+    rollback_quota_events,
+)
 from tenants.secrets import SecretError, get_tenant_secret, redact_secret_value
 from tenants.service import USABLE_TENANT_STATUSES
 
@@ -462,6 +467,31 @@ async def intercom_webhook(request: Request):
             "ticket_id": ticket.ticket_id,
         }
 
+    existing_job = get_job_by_ticket(current_tenant.tenant_id, ticket.ticket_id)
+    if existing_job is not None:
+        return {
+            "status": "duplicate_ignored",
+            "ticket_id": ticket.ticket_id,
+            "job_id": existing_job.id,
+        }
+
+    try:
+        quota_result = check_and_record_webhook_quota(
+            current_tenant.tenant_id,
+            ticket.ticket_id,
+        )
+    except TenantQuotaExceededError as exc:
+        raise HTTPException(
+            status_code=429,
+            detail=exc.detail,
+            headers={"Retry-After": str(exc.retry_after_seconds)},
+        ) from exc
+    except (TenantNotFoundError, TenantStatusError):
+        raise HTTPException(
+            status_code=404,
+            detail="Tenant not found",
+        )
+
     try:
         job, created = enqueue_job(
             current_tenant.tenant_id,
@@ -469,12 +499,17 @@ async def intercom_webhook(request: Request):
             ticket_to_job_payload(ticket),
         )
     except (TenantNotFoundError, TenantStatusError):
+        rollback_quota_events(quota_result.event_ids)
         raise HTTPException(
             status_code=404,
             detail="Tenant not found",
         )
+    except Exception:
+        rollback_quota_events(quota_result.event_ids)
+        raise
 
     if not created:
+        rollback_quota_events(quota_result.event_ids)
         return {
             "status": "duplicate_ignored",
             "ticket_id": ticket.ticket_id,

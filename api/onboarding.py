@@ -49,6 +49,7 @@ _ORDERED_PROVIDERS: tuple[str, ...] = (
     "sentry",
     "github",
     "intercom_webhook",
+    "slack",
 )
 _CORE_PIPELINE_PROVIDERS: frozenset[str] = frozenset(
     {"llm", "intercom", "sentry", "github"}
@@ -59,6 +60,7 @@ OPENROUTER_CHAT_URL = "https://openrouter.ai/api/v1/chat/completions"
 INTERCOM_ME_URL = "https://api.intercom.io/me"
 SENTRY_ORG_URL_TEMPLATE = "https://sentry.io/api/0/organizations/{sentry_org}/"
 GITHUB_REPO_URL_TEMPLATE = "https://api.github.com/repos/{github_repo}"
+SLACK_AUTH_TEST_URL = "https://slack.com/api/auth.test"
 
 # Optional test transport override for deterministic credential validation tests.
 _http_transport: httpx.AsyncBaseTransport | None = None
@@ -83,6 +85,7 @@ class SecretSubmissionRequest(BaseModel):
     sentry_org: str | None = Field(default=None, max_length=128)
     github_repo: str | None = Field(default=None, max_length=200)
     intercom_workspace_id: str | None = Field(default=None, max_length=128)
+    slack_channel: str | None = Field(default=None, max_length=128)
 
 
 def _safe_metadata(metadata: dict[str, Any], *secrets: str | None) -> dict[str, Any]:
@@ -574,6 +577,84 @@ def _validate_intercom_webhook_secret(secret: str) -> ProviderValidationResult:
     )
 
 
+async def validate_slack_credential(
+    bot_token: str,
+    *,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> ProviderValidationResult:
+    """Validate a Slack bot token via Slack auth.test."""
+    cleaned_token = (bot_token or "").strip()
+    if not cleaned_token:
+        return ProviderValidationResult(
+            ok=False,
+            provider="slack",
+            detail="Slack bot token is required",
+        )
+
+    headers = {
+        "Authorization": f"Bearer {cleaned_token}",
+        "Accept": "application/json",
+    }
+    try:
+        status_code, payload = await _bounded_http_request(
+            "POST",
+            SLACK_AUTH_TEST_URL,
+            headers=headers,
+            transport=transport,
+        )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "onboarding_validation_network_error provider=slack error=%s",
+            type(exc).__name__,
+        )
+        return ProviderValidationResult(
+            ok=False,
+            provider="slack",
+            detail=redact_secret_value(
+                f"Unable to reach Slack for credential validation ({type(exc).__name__})",
+                cleaned_token,
+            ),
+        )
+
+    if status_code == 200 and isinstance(payload, dict) and payload.get("ok") is True:
+        metadata: dict[str, Any] = {}
+        for key in ("team", "team_id", "bot_id", "user_id"):
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                metadata[key] = val.strip()
+        return ProviderValidationResult(
+            ok=True,
+            provider="slack",
+            detail="Slack credentials verified",
+            metadata=_safe_metadata(metadata, cleaned_token),
+            status_code=status_code,
+        )
+
+    slack_error = (
+        str(payload.get("error"))
+        if isinstance(payload, dict) and payload.get("error")
+        else None
+    )
+    if status_code == 200 and slack_error:
+        detail = f"Slack rejected credentials ({slack_error})"
+    elif status_code in (401, 403):
+        detail = f"Slack rejected credentials (HTTP {status_code})"
+    elif slack_error:
+        detail = f"Slack validation failed (HTTP {status_code}: {slack_error})"
+    else:
+        detail = f"Slack validation failed (HTTP {status_code})"
+    logger.info(
+        "onboarding_validation_rejected provider=slack status=%s",
+        status_code,
+    )
+    return ProviderValidationResult(
+        ok=False,
+        provider="slack",
+        detail=redact_secret_value(detail, cleaned_token),
+        status_code=status_code,
+    )
+
+
 async def _validate_provider_submission(
     provider: str,
     payload: SecretSubmissionRequest,
@@ -658,6 +739,12 @@ async def _validate_provider_submission(
 
     if provider == "intercom_webhook":
         return _validate_intercom_webhook_secret(payload.secret), settings_patch
+
+    if provider == "slack":
+        result = await validate_slack_credential(payload.secret)
+        if result.ok and payload.slack_channel is not None:
+            settings_patch["slack_channel"] = payload.slack_channel
+        return result, settings_patch
 
     raise InvalidSecretProviderError(f"Unsupported secret provider: {provider!r}")
 

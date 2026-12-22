@@ -39,6 +39,8 @@ CONTROL_REQUIRED_TABLES: frozenset[str] = frozenset(
         "audit_log",
         "platform_admins",
         "admin_sessions",
+        "outbound_deliveries",
+        "tenant_quota_events",
     }
 )
 

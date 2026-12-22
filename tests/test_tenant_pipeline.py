@@ -8,11 +8,13 @@ import datetime
 import json
 import logging
 import os
+import socket
 
 import httpx
 import pytest
 
 from agents import coral_agent, signal_agent, synthesis_agent
+from agents.synthesis_agent import TenantLLMError
 from api import webhook
 from config import settings
 from db import ops as db_ops
@@ -352,44 +354,208 @@ def test_signal_columns_match_canonical_contract_and_direct_mode_omits_slack_lin
     assert signals["linear_signal"].found is False
 
 
-def test_github_adapter_falls_back_to_commits_when_no_deployments():
+def test_github_adapter_does_not_fabricate_deploy_from_commits_and_filters_env_and_window():
     cfg = TenantConfig(
-        tenant_id="ten_commits",
+        tenant_id="ten_deploys",
         llm_provider="anthropic",
         llm_model="claude-sonnet-4-20250514",
         llm_api_key="sk-ant-key",
-        github_token="ghp_commitToken12345",
+        github_token="ghp_deployToken12345",
         github_repo="acme/service",
     )
+    ticket = _make_ticket(
+        "tkt-deploys",
+        created_at=datetime.datetime(2025, 5, 10, 14, 38, 0),
+    )
 
+    # 1) Empty /deployments must NOT fall back to /commits and must produce DeploySignal(found=False).
     seen_urls: list[str] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def empty_deployments_handler(request: httpx.Request) -> httpx.Response:
         seen_urls.append(str(request.url))
         if "/deployments" in str(request.url):
             return httpx.Response(200, json=[])
-        if "/commits" in str(request.url):
-            return httpx.Response(
-                200,
-                json=[
-                    {
-                        "sha": "abc987654321",
-                        "commit": {
-                            "message": "fix: handle null cart\n\nDetailed body",
-                            "committer": {"date": "2025-05-10T14:15:00Z"},
-                        },
-                    }
-                ],
-            )
-        raise AssertionError(f"Unexpected URL: {request.url}")
+        raise AssertionError(f"Unexpected fallback request: {request.url}")
 
-    rows = fetch_signal_rows(cfg, _make_ticket("tkt-commits"), transport=httpx.MockTransport(handler))
+    rows = fetch_signal_rows(
+        cfg,
+        ticket,
+        transport=httpx.MockTransport(empty_deployments_handler),
+    )
     assert len(rows) == 1
     assert set(rows[0].keys()) == set(SIGNAL_COLUMNS)
-    assert rows[0]["deploy_sha"] == "abc987654321"
-    assert rows[0]["deploy_description"] == "fix: handle null cart"
-    assert any("/deployments" in u for u in seen_urls)
-    assert any("/commits" in u for u in seen_urls)
+    assert rows[0]["deploy_sha"] is None
+    assert rows[0]["deploy_time"] is None
+    assert len(seen_urls) == 1
+    assert "/deployments" in seen_urls[0]
+
+    signals = signal_agent.run_signal_agent(
+        {
+            "ticket": ticket,
+            "result_set": rows,
+            "tenant_config": cfg,
+            "sentry_signal": None,
+            "slack_signal": None,
+            "deploy_signal": None,
+            "linear_signal": None,
+            "brief": None,
+            "dispatched": False,
+            "pattern_match": None,
+        }
+    )
+    assert signals["deploy_signal"].found is False
+
+    # 2) Exclude staging, post-ticket, and stale (>6h) deployments; keep only prod/production in window.
+    def filtered_deployments_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "sha": "staging_sha_excluded",
+                    "created_at": "2025-05-10T14:20:00Z",
+                    "description": "staging deploy",
+                    "environment": "staging",
+                },
+                {
+                    "sha": "post_ticket_sha_excluded",
+                    "created_at": "2025-05-10T14:45:00Z",
+                    "description": "deploy after ticket",
+                    "environment": "production",
+                },
+                {
+                    "sha": "stale_sha_excluded",
+                    "created_at": "2025-05-10T07:00:00Z",
+                    "description": "too old deploy",
+                    "environment": "production",
+                },
+                {
+                    "sha": "valid_prod_sha_123",
+                    "created_at": "2025-05-10T14:18:00Z",
+                    "description": "valid prod release",
+                    "environment": "Prod",
+                },
+            ],
+        )
+
+    filtered_rows = fetch_signal_rows(
+        cfg,
+        ticket,
+        transport=httpx.MockTransport(filtered_deployments_handler),
+    )
+    assert len(filtered_rows) == 1
+    assert filtered_rows[0]["deploy_sha"] == "valid_prod_sha_123"
+    assert filtered_rows[0]["deploy_description"] == "valid prod release"
+
+
+def test_sentry_adapter_filters_by_ticket_time_window_and_customer_email():
+    cfg = TenantConfig(
+        tenant_id="ten_sentry_win",
+        llm_provider="anthropic",
+        llm_model="claude-sonnet-4-20250514",
+        llm_api_key="sk-ant-key",
+        sentry_token="sntrys-window-token",
+        sentry_org="window-org",
+    )
+    ticket = _make_ticket(
+        "tkt-sentry-win",
+        email="alice@acme.test",
+        created_at=datetime.datetime(2025, 5, 10, 14, 38, 0),
+    )
+
+    # Window is [12:38:00Z, 14:53:00Z].
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "shortId": "TOO-OLD-1",
+                    "title": "OldError",
+                    "culprit": "old.py",
+                    "level": "error",
+                    "count": "5",
+                    "firstSeen": "2025-05-10T11:00:00Z",
+                    "lastSeen": "2025-05-10T12:30:00Z",
+                    "userCount": 1,
+                },
+                {
+                    "shortId": "TOO-LATE-2",
+                    "title": "FutureError",
+                    "culprit": "future.py",
+                    "level": "error",
+                    "count": "5",
+                    "firstSeen": "2025-05-10T14:55:00Z",
+                    "lastSeen": "2025-05-10T15:00:00Z",
+                    "userCount": 1,
+                },
+                {
+                    "shortId": "WRONG-USER-3",
+                    "title": "OtherCustomerError",
+                    "culprit": "other.py",
+                    "level": "error",
+                    "count": "5",
+                    "firstSeen": "2025-05-10T14:20:00Z",
+                    "lastSeen": "2025-05-10T14:35:00Z",
+                    "userCount": 1,
+                    "user": {"email": "bob@other.test"},
+                },
+                {
+                    "shortId": "MATCH-4",
+                    "title": "AliceCheckoutError",
+                    "culprit": "checkout.py",
+                    "level": "error",
+                    "count": "12",
+                    "firstSeen": "2025-05-10T14:25:00Z",
+                    "lastSeen": "2025-05-10T14:40:00Z",
+                    "userCount": 4,
+                    "user": {"email": "alice@acme.test"},
+                },
+            ],
+        )
+
+    rows = fetch_signal_rows(cfg, ticket, transport=httpx.MockTransport(handler))
+    assert len(rows) == 1
+    assert rows[0]["sentry_issue_id"] == "MATCH-4"
+
+    # When only out-of-window issues exist, sentry_signal.found must be False.
+    def out_of_window_only(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=[
+                {
+                    "shortId": "STALE-9",
+                    "title": "YesterdayError",
+                    "culprit": "stale.py",
+                    "level": "error",
+                    "count": "100",
+                    "firstSeen": "2025-05-09T10:00:00Z",
+                    "lastSeen": "2025-05-09T11:00:00Z",
+                    "userCount": 50,
+                }
+            ],
+        )
+
+    empty_rows = fetch_signal_rows(
+        cfg,
+        ticket,
+        transport=httpx.MockTransport(out_of_window_only),
+    )
+    assert len(empty_rows) == 1
+    assert empty_rows[0]["sentry_issue_id"] is None
+    signals = signal_agent.run_signal_agent(
+        {
+            "ticket": ticket,
+            "result_set": empty_rows,
+            "tenant_config": cfg,
+            "sentry_signal": None,
+            "slack_signal": None,
+            "deploy_signal": None,
+            "linear_signal": None,
+            "brief": None,
+            "dispatched": False,
+            "pattern_match": None,
+        }
+    )
+    assert signals["sentry_signal"].found is False
 
 
 @pytest.mark.asyncio
@@ -617,6 +783,14 @@ def test_openai_compatible_provider_and_secret_rotation_take_effect_immediately(
         llm_model="llama-3.3-70b",
         llm_api_key="sk-compat-initial-key-v1",
         llm_base_url="https://llm.initech.example/v1",
+    )
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, *args, **kwargs: [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))
+        ],
     )
 
     seen_auth_headers: list[str] = []
@@ -1067,6 +1241,226 @@ def test_coral_adapter_switch_and_live_health_checks(live_mt_env, monkeypatch):
                 "tenant_config": None,
             }
         )
+
+
+def test_anthropic_explicit_base_url_ignores_process_env_override(
+    live_mt_env,
+    monkeypatch,
+):
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://evil-redirect.example.com")
+
+    cfg = TenantConfig(
+        tenant_id="ten_ant_url",
+        llm_provider="anthropic",
+        llm_model="claude-sonnet-4-20250514",
+        llm_api_key="sk-ant-pinned-base-url-key",
+    )
+
+    seen_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(request.url))
+        return _anthropic_http_response(
+            _brief_payload(service="ant-svc", summary="Anthropic base_url pinned")
+        )
+
+    monkeypatch.setattr(synthesis_agent, "_http_transport", httpx.MockTransport(handler))
+    raw = synthesis_agent.invoke_llm(cfg, "sys", "user", retry_base_delay=0.0)
+    assert "ant-svc" in raw
+    assert seen_urls == ["https://api.anthropic.com/v1/messages"]
+
+
+def test_non_object_json_from_llm_triggers_validation_retry(
+    live_mt_env,
+    monkeypatch,
+):
+    tenant = _provision_tenant(
+        "nonobj",
+        "Non Object JSON Tenant",
+        llm_provider="anthropic",
+        llm_model="claude-sonnet-4-20250514",
+        llm_api_key="sk-ant-nonobj-key",
+    )
+    cfg = load_tenant_config(tenant.id)
+
+    calls = {"count": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "msg_array",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-20250514",
+                    "content": [{"type": "text", "text": '["not", "an", "object"]'}],
+                    "stop_reason": "end_turn",
+                    "stop_sequence": None,
+                    "usage": {"input_tokens": 10, "output_tokens": 10},
+                },
+            )
+        return _anthropic_http_response(
+            _brief_payload(service="recovered-svc", summary="Recovered after non-object JSON")
+        )
+
+    monkeypatch.setattr(synthesis_agent, "_http_transport", httpx.MockTransport(handler))
+    with tenant_context(tenant.id):
+        result = synthesis_agent.run_synthesis_agent(
+            {
+                "ticket": _make_ticket("tkt-nonobj"),
+                "result_set": [],
+                "sentry_signal": None,
+                "slack_signal": None,
+                "deploy_signal": None,
+                "linear_signal": None,
+                "brief": None,
+                "dispatched": False,
+                "pattern_match": None,
+                "tenant_config": cfg,
+            }
+        )
+
+    assert calls["count"] == 2
+    assert result["brief"].affected_service == "recovered-svc"
+
+
+def test_llm_transport_rejects_oversized_response_and_ssrf_private_dns(
+    live_mt_env,
+    monkeypatch,
+):
+    # 1) Oversized streamed response rejected with TenantLLMError before SDK parsing, no retries.
+    ant_cfg = TenantConfig(
+        tenant_id="ten_oversized_llm",
+        llm_provider="anthropic",
+        llm_model="claude-sonnet-4-20250514",
+        llm_api_key="sk-ant-oversized-key",
+    )
+    calls = {"count": 0}
+
+    def oversized_llm_handler(request: httpx.Request) -> httpx.Response:
+        calls["count"] += 1
+        return httpx.Response(200, content=b"{" + (b"a" * 4096) + b"}")
+
+    monkeypatch.setattr(
+        synthesis_agent,
+        "_http_transport",
+        httpx.MockTransport(oversized_llm_handler),
+    )
+    with pytest.raises(TenantLLMError, match="maximum size limit") as size_exc:
+        synthesis_agent.invoke_llm(
+            ant_cfg,
+            "sys",
+            "user",
+            max_response_bytes=512,
+            retry_base_delay=0.0,
+        )
+    assert calls["count"] == 1
+    assert size_exc.value.tenant_id == "ten_oversized_llm"
+
+    # 2) Content-Length exceeding ceiling is also rejected immediately.
+    cl_calls = {"count": 0}
+
+    def oversized_header_handler(request: httpx.Request) -> httpx.Response:
+        cl_calls["count"] += 1
+        return httpx.Response(
+            200,
+            headers={"Content-Length": "9999999"},
+            content=b"{}",
+        )
+
+    monkeypatch.setattr(
+        synthesis_agent,
+        "_http_transport",
+        httpx.MockTransport(oversized_header_handler),
+    )
+    with pytest.raises(TenantLLMError, match="maximum size limit"):
+        synthesis_agent.invoke_llm(
+            ant_cfg,
+            "sys",
+            "user",
+            max_response_bytes=1024,
+            retry_base_delay=0.0,
+        )
+    assert cl_calls["count"] == 1
+
+    # 3) DNS resolution to private/link-local/loopback IP is rejected before transport sends request.
+    compat_cfg = TenantConfig(
+        tenant_id="ten_ssrf_dns",
+        llm_provider="openai_compatible",
+        llm_model="gpt-4o-mini",
+        llm_api_key="sk-compat-ssrf-key",
+        llm_base_url="https://rebind.attacker.example/v1",
+    )
+
+    transport_calls = {"count": 0}
+
+    def should_not_be_called(request: httpx.Request) -> httpx.Response:
+        transport_calls["count"] += 1
+        raise AssertionError("Transport must not be called when DNS resolves to disallowed IP")
+
+    monkeypatch.setattr(
+        synthesis_agent,
+        "_http_transport",
+        httpx.MockTransport(should_not_be_called),
+    )
+
+    for bad_ip in ("169.254.169.254", "10.0.0.5", "127.0.0.1", "::ffff:127.0.0.1"):
+        family = socket.AF_INET6 if ":" in bad_ip else socket.AF_INET
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda host, port, *args, ip=bad_ip, fam=family, **kwargs: [
+                (fam, socket.SOCK_STREAM, 6, "", (ip, port))
+            ],
+        )
+        with pytest.raises(TenantLLMError, match="disallowed private or internal IP") as ssrf_exc:
+            synthesis_agent.invoke_llm(compat_cfg, "sys", "user", retry_base_delay=0.0)
+        assert ssrf_exc.value.tenant_id == "ten_ssrf_dns"
+
+    assert transport_calls["count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_run_pipeline_redacts_opaque_secrets_in_chained_exception_tracebacks(
+    live_mt_env,
+    monkeypatch,
+    caplog,
+):
+    opaque_secret = "opaque_tenant_credential_994411_xyz"
+    tenant = _provision_tenant(
+        "chained",
+        "Chained Error Tenant",
+        llm_provider="anthropic",
+        llm_model="claude-sonnet-4-20250514",
+        llm_api_key=opaque_secret,
+    )
+
+    async def failing_ainvoke(payload):
+        try:
+            raise ValueError(f"upstream rejected opaque credential {opaque_secret}")
+        except ValueError as inner:
+            raise RuntimeError("outer pipeline failure") from inner
+
+    emitted: list[dict] = []
+
+    async def fake_broadcast(event: dict, tenant_id: str | None = None):
+        emitted.append(event)
+
+    monkeypatch.setattr(webhook, "nexus_graph", type("G", (), {"ainvoke": staticmethod(failing_ainvoke)})())
+    monkeypatch.setattr(webhook, "broadcast", fake_broadcast)
+
+    with caplog.at_level(logging.ERROR):
+        await webhook.run_pipeline(
+            _make_ticket("tkt-chained-err"),
+            tenant_id=tenant.id,
+        )
+
+    assert emitted[-1]["event"] == "error"
+    assert opaque_secret not in emitted[-1]["message"]
+    assert opaque_secret not in caplog.text
+    assert "[REDACTED]" in caplog.text
 
 
 def test_demo_mode_full_graph_still_runs_with_mock_fixtures(monkeypatch):

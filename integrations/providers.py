@@ -11,6 +11,7 @@ import json
 import logging
 import random
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import quote
 
@@ -69,9 +70,8 @@ SENTRY_ISSUES_URL_TEMPLATE = (
 GITHUB_DEPLOYMENTS_URL_TEMPLATE = (
     "https://api.github.com/repos/{github_repo}/deployments?per_page=5"
 )
-GITHUB_COMMITS_URL_TEMPLATE = (
-    "https://api.github.com/repos/{github_repo}/commits?per_page=5"
-)
+
+PRODUCTION_DEPLOYMENT_ENVIRONMENTS: frozenset[str] = frozenset({"production", "prod"})
 
 # Optional test transport override for deterministic pipeline tests.
 _http_transport: httpx.BaseTransport | None = None
@@ -118,6 +118,56 @@ def _safe_int(value: Any, default: int = 0) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    return _to_utc(parsed)
+
+
+def _extract_sentry_user_emails(item: dict[str, Any]) -> set[str]:
+    emails: set[str] = set()
+    for key in ("userEmail", "user_email", "email"):
+        val = item.get(key)
+        if isinstance(val, str) and val.strip():
+            emails.add(val.strip().lower())
+
+    user_obj = item.get("user")
+    if isinstance(user_obj, dict):
+        val = user_obj.get("email")
+        if isinstance(val, str) and val.strip():
+            emails.add(val.strip().lower())
+
+    metadata = item.get("metadata")
+    if isinstance(metadata, dict):
+        for key in ("user_email", "userEmail", "email"):
+            val = metadata.get(key)
+            if isinstance(val, str) and val.strip():
+                emails.add(val.strip().lower())
+
+    tags = item.get("tags")
+    if isinstance(tags, list):
+        for tag in tags:
+            if not isinstance(tag, dict):
+                continue
+            tag_key = str(tag.get("key") or "").strip().lower()
+            if tag_key in ("user.email", "user_email", "email"):
+                val = tag.get("value")
+                if isinstance(val, str) and val.strip():
+                    emails.add(val.strip().lower())
+
+    return emails
 
 
 def load_tenant_config(
@@ -440,6 +490,7 @@ def _fetch_intercom_conversation(
 
 def _fetch_sentry_issues(
     tenant_config: TenantConfig,
+    ticket: TicketContext,
     **http_kwargs: Any,
 ) -> list[dict[str, Any]]:
     if not tenant_config.sentry_token or not tenant_config.sentry_org:
@@ -469,6 +520,11 @@ def _fetch_sentry_issues(
     if not isinstance(payload, list):
         return []
 
+    ticket_utc = _to_utc(ticket.created_at)
+    window_start = ticket_utc - timedelta(hours=2)
+    window_end = ticket_utc + timedelta(minutes=15)
+    customer_email = (ticket.customer_email or "").strip().lower()
+
     issues: list[dict[str, Any]] = []
     for item in payload:
         if not isinstance(item, dict):
@@ -476,6 +532,15 @@ def _fetch_sentry_issues(
         issue_id = item.get("shortId") or item.get("id")
         if not issue_id:
             continue
+
+        last_seen_utc = _parse_iso_utc(item.get("lastSeen"))
+        if last_seen_utc is None or not (window_start <= last_seen_utc <= window_end):
+            continue
+
+        issue_emails = _extract_sentry_user_emails(item)
+        if issue_emails and customer_email and customer_email not in issue_emails:
+            continue
+
         issues.append(
             {
                 "sentry_issue_id": str(issue_id),
@@ -493,6 +558,7 @@ def _fetch_sentry_issues(
 
 def _fetch_github_deployments(
     tenant_config: TenantConfig,
+    ticket: TicketContext,
     **http_kwargs: Any,
 ) -> list[dict[str, Any]]:
     if not tenant_config.github_token or not tenant_config.github_repo:
@@ -520,62 +586,36 @@ def _fetch_github_deployments(
         headers=headers,
         **http_kwargs,
     )
-
-    deploys: list[dict[str, Any]] = []
-    if isinstance(payload, list) and payload:
-        # Prefer production deployments first when available.
-        ordered = sorted(
-            (item for item in payload if isinstance(item, dict)),
-            key=lambda item: 0 if str(item.get("environment") or "").lower() == "production" else 1,
-        )
-        for item in ordered:
-            sha = item.get("sha")
-            if not sha:
-                continue
-            description = item.get("description") or item.get("environment")
-            deploys.append(
-                {
-                    "deploy_sha": str(sha),
-                    "deploy_time": item.get("created_at") or item.get("updated_at"),
-                    "deploy_description": str(description) if description is not None else None,
-                }
-            )
-        if deploys:
-            return deploys
-
-    # Fallback to recent commits when the repository has no GitHub Deployments records.
-    commits_url = GITHUB_COMMITS_URL_TEMPLATE.format(github_repo=validated_repo)
-    commits_payload = _request_json(
-        tenant_config,
-        provider="github",
-        url=commits_url,
-        headers=headers,
-        **http_kwargs,
-    )
-    if not isinstance(commits_payload, list):
+    if not isinstance(payload, list) or not payload:
         return []
 
-    for item in commits_payload:
+    ticket_utc = _to_utc(ticket.created_at)
+    window_start = ticket_utc - timedelta(hours=6)
+    window_end = ticket_utc
+
+    deploys: list[dict[str, Any]] = []
+    for item in payload:
         if not isinstance(item, dict):
             continue
         sha = item.get("sha")
         if not sha:
             continue
-        commit_obj = item.get("commit") if isinstance(item.get("commit"), dict) else {}
-        committer = commit_obj.get("committer") if isinstance(commit_obj.get("committer"), dict) else {}
-        author = commit_obj.get("author") if isinstance(commit_obj.get("author"), dict) else {}
-        commit_date = committer.get("date") or author.get("date")
-        raw_message = commit_obj.get("message")
-        description = (
-            str(raw_message).splitlines()[0].strip()
-            if isinstance(raw_message, str) and raw_message.strip()
-            else None
-        )
+
+        env = str(item.get("environment") or "").strip().lower()
+        if env not in PRODUCTION_DEPLOYMENT_ENVIRONMENTS:
+            continue
+
+        created_at = item.get("created_at")
+        created_utc = _parse_iso_utc(created_at)
+        if created_utc is None or not (window_start <= created_utc <= window_end):
+            continue
+
+        description = item.get("description") or item.get("environment")
         deploys.append(
             {
                 "deploy_sha": str(sha),
-                "deploy_time": commit_date,
-                "deploy_description": description,
+                "deploy_time": created_at,
+                "deploy_description": str(description) if description is not None else None,
             }
         )
     return deploys
@@ -630,8 +670,8 @@ def fetch_signal_rows(
 
     # Fetch Intercom conversation metadata when Intercom token is configured.
     _fetch_intercom_conversation(tenant_config, ticket, **http_kwargs)
-    sentry_issues = _fetch_sentry_issues(tenant_config, **http_kwargs)
-    github_deploys = _fetch_github_deployments(tenant_config, **http_kwargs)
+    sentry_issues = _fetch_sentry_issues(tenant_config, ticket, **http_kwargs)
+    github_deploys = _fetch_github_deployments(tenant_config, ticket, **http_kwargs)
 
     row_count = max(len(sentry_issues), len(github_deploys))
     if row_count == 0:

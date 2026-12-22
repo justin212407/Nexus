@@ -1,6 +1,8 @@
+import ipaddress
 import json
 import logging
 import random
+import socket
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -40,14 +42,176 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger(__name__)
 
+ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_LLM_TIMEOUT_SECONDS = 30.0
 DEFAULT_LLM_MAX_RETRIES = 2
 DEFAULT_LLM_RETRY_BASE_DELAY_SECONDS = 0.25
+MAX_LLM_RESPONSE_BYTES = 524_288  # 512 KiB
 
 # Optional test overrides for deterministic HTTP testing and fast retry tests.
 _http_transport: httpx.BaseTransport | None = None
 _sleep = time.sleep
+
+
+class TenantLLMError(TenantProviderError):
+    """Raised when an LLM request violates size, SSRF, or provider safety constraints."""
+
+
+def _is_disallowed_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        return _is_disallowed_ip(ip.ipv4_mapped)
+    return bool(
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
+
+
+def _validate_resolved_host_dns(
+    hostname: str,
+    port: int,
+    *,
+    tenant_id: str,
+    provider: str,
+) -> None:
+    """Resolve hostname at connection time and reject unsafe/private IP targets."""
+    cleaned_host = (hostname or "").strip().lower()
+    if not cleaned_host:
+        raise TenantLLMError(
+            tenant_id=tenant_id,
+            provider=f"llm:{provider}",
+            detail="LLM base URL host is empty",
+        )
+
+    is_local_host = cleaned_host in ("localhost", "127.0.0.1", "::1")
+    if is_local_host:
+        if settings.PRODUCTION_MODE:
+            raise TenantLLMError(
+                tenant_id=tenant_id,
+                provider=f"llm:{provider}",
+                detail="LLM host must not target localhost in production",
+            )
+        # Non-production localhost is explicitly permitted by validate_llm_base_url.
+        return
+
+    try:
+        addr_infos = socket.getaddrinfo(cleaned_host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise TenantLLMError(
+            tenant_id=tenant_id,
+            provider=f"llm:{provider}",
+            detail=f"Failed to resolve LLM host ({type(exc).__name__})",
+        ) from exc
+
+    if not addr_infos:
+        raise TenantLLMError(
+            tenant_id=tenant_id,
+            provider=f"llm:{provider}",
+            detail="LLM host resolved to no addresses",
+        )
+
+    for info in addr_infos:
+        sockaddr = info[4]
+        raw_ip = sockaddr[0]
+        try:
+            ip = ipaddress.ip_address(raw_ip)
+        except ValueError as exc:
+            raise TenantLLMError(
+                tenant_id=tenant_id,
+                provider=f"llm:{provider}",
+                detail="LLM host resolved to an invalid IP address",
+            ) from exc
+        if _is_disallowed_ip(ip):
+            raise TenantLLMError(
+                tenant_id=tenant_id,
+                provider=f"llm:{provider}",
+                detail="LLM host resolved to a disallowed private or internal IP address",
+            )
+
+
+class _BoundedSafeTransport(httpx.BaseTransport):
+    """Transport wrapper enforcing connection-time DNS SSRF checks and response byte ceilings."""
+
+    def __init__(
+        self,
+        wrapped: httpx.BaseTransport,
+        *,
+        tenant_id: str,
+        provider: str,
+        max_response_bytes: int = MAX_LLM_RESPONSE_BYTES,
+        validate_dns: bool = False,
+        secrets: tuple[str | None, ...] = (),
+        owns_wrapped: bool = False,
+    ) -> None:
+        self._wrapped = wrapped
+        self._tenant_id = tenant_id
+        self._provider = provider
+        self._max_response_bytes = max_response_bytes
+        self._validate_dns = validate_dns
+        self._secrets = secrets
+        self._owns_wrapped = owns_wrapped
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        if self._validate_dns:
+            port = request.url.port or (443 if request.url.scheme == "https" else 80)
+            _validate_resolved_host_dns(
+                request.url.host or "",
+                port,
+                tenant_id=self._tenant_id,
+                provider=self._provider,
+            )
+
+        response = self._wrapped.handle_request(request)
+        try:
+            raw_content_length = response.headers.get("content-length")
+            if raw_content_length is not None:
+                try:
+                    if int(raw_content_length) > self._max_response_bytes:
+                        raise TenantLLMError(
+                            tenant_id=self._tenant_id,
+                            provider=f"llm:{self._provider}",
+                            status_code=response.status_code,
+                            detail=(
+                                f"LLM response exceeded maximum size limit "
+                                f"({self._max_response_bytes} bytes)"
+                            ),
+                        )
+                except ValueError:
+                    pass
+
+            chunks: list[bytes] = []
+            total_bytes = 0
+            for chunk in response.stream:
+                total_bytes += len(chunk)
+                if total_bytes > self._max_response_bytes:
+                    raise TenantLLMError(
+                        tenant_id=self._tenant_id,
+                        provider=f"llm:{self._provider}",
+                        status_code=response.status_code,
+                        detail=(
+                            f"LLM response exceeded maximum size limit "
+                            f"({self._max_response_bytes} bytes)"
+                        ),
+                    )
+                chunks.append(chunk)
+
+            body = b"".join(chunks)
+            return httpx.Response(
+                status_code=response.status_code,
+                headers=response.headers,
+                content=body,
+                extensions=response.extensions,
+            )
+        finally:
+            response.close()
+
+    def close(self) -> None:
+        if self._owns_wrapped:
+            self._wrapped.close()
 
 
 SYSTEM_PROMPT = """You are NEXUS, a customer escalation intelligence system that analyzes support tickets using engineering signals.
@@ -142,6 +306,8 @@ def _parse_brief(raw_text: str) -> TechnicalBrief:
             cleaned = cleaned[:-3].strip()
 
     parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        raise ValueError("LLM JSON response must be a JSON object")
     return TechnicalBrief(**parsed)
 
 
@@ -217,6 +383,7 @@ def create_llm_client(
     *,
     timeout: float = DEFAULT_LLM_TIMEOUT_SECONDS,
     http_client: httpx.Client | None = None,
+    max_response_bytes: int = MAX_LLM_RESPONSE_BYTES,
 ):
     """Instantiate a fresh per-request LLM SDK client for a specific tenant."""
     provider = (tenant_config.llm_provider or "").strip().lower()
@@ -243,19 +410,50 @@ def create_llm_client(
             detail="Tenant llm_model is required",
         )
 
+    normalized_base_url: str | None = None
+    if provider == "openai_compatible":
+        if not tenant_config.llm_base_url or not tenant_config.llm_base_url.strip():
+            raise TenantConfigurationError(
+                tenant_id=tenant_config.tenant_id,
+                provider="llm",
+                detail="llm_base_url is required for openai_compatible providers",
+            )
+        try:
+            normalized_base_url = validate_llm_base_url(tenant_config.llm_base_url)
+        except InvalidTenantSettingsError as exc:
+            raise TenantConfigurationError(
+                tenant_id=tenant_config.tenant_id,
+                provider="llm",
+                detail=redact_secret_value(str(exc), *tenant_config.secret_values()),
+            ) from exc
+
     effective_http_client = http_client
     if effective_http_client is None:
-        client_kwargs: dict[str, Any] = {
-            "timeout": timeout,
-            "follow_redirects": False,
-        }
         if _http_transport is not None:
-            client_kwargs["transport"] = _http_transport
-        effective_http_client = httpx.Client(**client_kwargs)
+            base_transport = _http_transport
+            owns_wrapped = False
+        else:
+            base_transport = httpx.HTTPTransport()
+            owns_wrapped = True
+        safe_transport = _BoundedSafeTransport(
+            base_transport,
+            tenant_id=tenant_config.tenant_id,
+            provider=provider,
+            max_response_bytes=max_response_bytes,
+            validate_dns=(provider == "openai_compatible"),
+            secrets=tenant_config.secret_values(),
+            owns_wrapped=owns_wrapped,
+        )
+        effective_http_client = httpx.Client(
+            timeout=timeout,
+            follow_redirects=False,
+            transport=safe_transport,
+        )
 
     if provider == "anthropic":
         return Anthropic(
             api_key=api_key,
+            base_url=ANTHROPIC_BASE_URL,
             timeout=timeout,
             max_retries=0,
             http_client=effective_http_client,
@@ -276,22 +474,6 @@ def create_llm_client(
             max_retries=0,
             http_client=effective_http_client,
         )
-
-    # provider == "openai_compatible"
-    if not tenant_config.llm_base_url or not tenant_config.llm_base_url.strip():
-        raise TenantConfigurationError(
-            tenant_id=tenant_config.tenant_id,
-            provider="llm",
-            detail="llm_base_url is required for openai_compatible providers",
-        )
-    try:
-        normalized_base_url = validate_llm_base_url(tenant_config.llm_base_url)
-    except InvalidTenantSettingsError as exc:
-        raise TenantConfigurationError(
-            tenant_id=tenant_config.tenant_id,
-            provider="llm",
-            detail=redact_secret_value(str(exc), *tenant_config.secret_values()),
-        ) from exc
 
     return OpenAI(
         api_key=api_key,
@@ -346,6 +528,7 @@ def invoke_llm(
     max_retries: int = DEFAULT_LLM_MAX_RETRIES,
     retry_base_delay: float = DEFAULT_LLM_RETRY_BASE_DELAY_SECONDS,
     http_client: httpx.Client | None = None,
+    max_response_bytes: int = MAX_LLM_RESPONSE_BYTES,
 ) -> str:
     """Invoke a tenant's configured LLM provider with timeout, bounded retries, and redaction."""
     provider = (tenant_config.llm_provider or "").strip().lower()
@@ -354,6 +537,7 @@ def invoke_llm(
         tenant_config,
         timeout=timeout,
         http_client=http_client,
+        max_response_bytes=max_response_bytes,
     )
 
     total_attempts = max(1, max_retries + 1)
@@ -399,6 +583,8 @@ def invoke_llm(
             except (ValueError, TenantProviderError):
                 raise
             except Exception as exc:
+                if isinstance(exc.__cause__, TenantLLMError):
+                    raise exc.__cause__
                 status_code = _extract_status_code(exc)
                 retryable = _is_retryable_llm_error(exc, status_code)
                 safe_detail = redact_secret_value(

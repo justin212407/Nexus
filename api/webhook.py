@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import json
 import logging
+import traceback
 from contextlib import nullcontext
 from typing import Set
 
@@ -224,15 +225,15 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
 
             except Exception as e:
                 # ERROR EVENT
-                safe_error = redact_secret_value(
-                    str(e),
-                    *(tenant_config.secret_values() if tenant_config else ()),
-                )
+                tenant_secrets = tenant_config.secret_values() if tenant_config else ()
+                safe_error = redact_secret_value(str(e), *tenant_secrets)
+                safe_tb = redact_secret_value(traceback.format_exc(), *tenant_secrets)
                 logger.error(
-                    "Pipeline failed for ticket %s: %s",
+                    "Pipeline failed for ticket %s (%s): %s\n%s",
                     ticket.ticket_id,
+                    type(e).__name__,
                     safe_error,
-                    exc_info=True,
+                    safe_tb,
                 )
                 await _emit_sse({
                     "event": "error",

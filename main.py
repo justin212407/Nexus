@@ -1,3 +1,5 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -14,6 +16,7 @@ from api.tenant import router as tenant_router
 from api.webhook import router as webhook_router
 from config import settings
 from db.session import init_db
+from jobs.worker import JobWorker
 from security import health as readiness
 from security.hosts import allowed_host_patterns
 from security.logging import configure_logging
@@ -41,6 +44,19 @@ def _cors_origins() -> list[str]:
 
 def create_app() -> FastAPI:
     docs_enabled = settings.DOCS_ENABLED and not settings.PRODUCTION_MODE
+    worker = JobWorker()
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI):
+        """Initialize SQLite and run the in-process durable job worker cleanly."""
+        init_db()
+        app_instance.state.lifespan_started = True
+        if settings.JOB_WORKER_ENABLED:
+            await worker.start()
+        try:
+            yield
+        finally:
+            await worker.stop()
 
     app = FastAPI(
         title="NEXUS",
@@ -49,7 +65,10 @@ def create_app() -> FastAPI:
         docs_url="/docs" if docs_enabled else None,
         redoc_url="/redoc" if docs_enabled else None,
         openapi_url="/openapi.json" if docs_enabled else None,
+        lifespan=lifespan,
     )
+    app.state.job_worker = worker
+    app.state.lifespan_started = False
 
     configure_logging()
 
@@ -101,11 +120,6 @@ def create_app() -> FastAPI:
     app.include_router(actions_router)
     app.include_router(demo_router)
 
-    @app.on_event("startup")
-    async def startup():
-        """Initialise SQLite on every startup. CREATE TABLE IF NOT EXISTS is idempotent."""
-        init_db()
-
     @app.get("/health")
     async def health():
         """
@@ -120,16 +134,42 @@ def create_app() -> FastAPI:
 
     @app.get("/ready")
     async def ready():
-        """Readiness check for the database, data directory, and disk space."""
+        """Readiness check for the database, data directory, disk space, and job worker."""
         database_ok, database_detail = readiness.check_database()
         directory_ok, directory_detail = readiness.check_data_directory()
         disk_ok, disk_detail = readiness.check_disk_space()
+
+        worker_status = worker.status()
+        if not settings.JOB_WORKER_ENABLED:
+            worker_check = {
+                "ok": True,
+                "detail": "disabled",
+                **worker_status,
+            }
+        elif worker_status["running"]:
+            worker_check = {
+                "ok": True,
+                "detail": "running",
+                **worker_status,
+            }
+        elif not app.state.lifespan_started and not settings.PRODUCTION_MODE:
+            worker_check = {
+                "ok": True,
+                "detail": "standby",
+                **worker_status,
+            }
+        else:
+            worker_check = {
+                "ok": False,
+                "detail": "stopped" if app.state.lifespan_started else "not_started",
+                **worker_status,
+            }
 
         checks = {
             "database": {"ok": database_ok, "detail": database_detail},
             "data_directory": {"ok": directory_ok, "detail": directory_detail},
             "disk_space": {"ok": disk_ok, "detail": disk_detail},
-            "worker": {"ok": True, "detail": "inline"},
+            "worker": worker_check,
         }
         is_ready = all(check["ok"] for check in checks.values())
 

@@ -87,6 +87,14 @@ class Settings(BaseSettings):
     LOGIN_LOCKOUT_MINUTES: int = 15
     APP_PUBLIC_SCHEME: str = "https"
 
+    # -- Durable jobs & worker --
+    JOB_MAX_CONCURRENCY: int = 2
+    JOB_LEASE_SECONDS: int = 120
+    JOB_MAX_ATTEMPTS: int = 3
+    JOB_POLL_INTERVAL_SECONDS: float = 1.0
+    JOB_BACKOFF_BASE_SECONDS: float = 5.0
+    JOB_WORKER_ENABLED: bool = True
+
     class Config:
         env_file = ".env"
 

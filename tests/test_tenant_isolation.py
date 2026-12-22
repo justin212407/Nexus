@@ -170,15 +170,17 @@ def test_control_and_tenant_migrations_are_idempotent_and_report_versions(tmp_pa
         "0002_admin_sessions",
         "0003_jobs_backoff",
         "0004_outbound_and_quotas",
+        "0005_totp_oidc",
     )
-    assert first.current_version == "0004_outbound_and_quotas"
+    assert first.current_version == "0005_totp_oidc"
     assert second.applied == ()
-    assert second.current_version == "0004_outbound_and_quotas"
+    assert second.current_version == "0005_totp_oidc"
     assert get_applied_migrations(fresh_control) == [
         "0001_initial",
         "0002_admin_sessions",
         "0003_jobs_backoff",
         "0004_outbound_and_quotas",
+        "0005_totp_oidc",
     ]
 
     fresh_tenant = tmp_path / "fresh_tenant.db"
@@ -270,7 +272,7 @@ def test_migrations_cli_runs_and_reports_versions(capsys):
     output = json.loads(capsys.readouterr().out)
 
     assert exit_code == 0
-    assert output["control"]["current_version"] == "0004_outbound_and_quotas"
+    assert output["control"]["current_version"] == "0005_totp_oidc"
     assert output["tenants"][tenant_a.id]["current_version"] == "0001_initial"
 
 
@@ -647,7 +649,7 @@ def test_host_middleware_routes_by_subdomain_and_verified_custom_domain_and_rese
 def test_init_db_migrates_control_and_existing_tenants():
     tenant_a, _ = create_tenant("init-alpha", "Init Alpha")
     summary = init_db()
-    assert summary["control"].current_version == "0004_outbound_and_quotas"
+    assert summary["control"].current_version == "0005_totp_oidc"
     assert summary["tenants"][tenant_a.id].current_version == "0001_initial"
     assert control_database_path().exists()
 

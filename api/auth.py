@@ -46,6 +46,7 @@ from auth.tokens import (
     consume_email_token,
     create_email_token,
 )
+from auth.totp import create_mfa_challenge, is_totp_enabled
 from auth.turnstile import TurnstileVerificationError, verify_turnstile
 from config import settings
 from db.control import get_control_session, init_control_db
@@ -530,6 +531,8 @@ async def login(payload: LoginRequest, request: Request):
 
     auth_rate_limiter.record_login_success(tenant.id, normalized_email)
     now_str = format_utc(utc_now())
+    mfa_challenge = None
+    created = None
 
     with get_control_session(immediate=True) as conn:
         status_row = conn.execute(
@@ -549,18 +552,44 @@ async def login(payload: LoginRequest, request: Request):
                 (upgraded_hash, now_str, user_row["id"]),
             )
 
-        created = create_session(tenant.id, user_row["id"], conn=conn)
-        record_audit_event(
-            action="auth.login",
-            actor_type="user",
-            actor_id=user_row["id"],
-            tenant_id=tenant.id,
-            target_type="session",
-            target_id=created.session_id,
-            ip_address=client_ip,
-            conn=conn,
+        if is_totp_enabled(tenant.id, user_row["id"], conn=conn):
+            mfa_challenge = create_mfa_challenge(tenant.id, user_row["id"], conn=conn)
+            record_audit_event(
+                action="auth.mfa_challenge_issued",
+                actor_type="user",
+                actor_id=user_row["id"],
+                tenant_id=tenant.id,
+                target_type="mfa_challenge",
+                target_id=mfa_challenge.challenge_id,
+                detail={"method": "password"},
+                ip_address=client_ip,
+                conn=conn,
+            )
+        else:
+            created = create_session(tenant.id, user_row["id"], conn=conn)
+            record_audit_event(
+                action="auth.login",
+                actor_type="user",
+                actor_id=user_row["id"],
+                tenant_id=tenant.id,
+                target_type="session",
+                target_id=created.session_id,
+                ip_address=client_ip,
+                conn=conn,
+            )
+
+    if mfa_challenge is not None:
+        return JSONResponse(
+            status_code=200,
+            content={
+                "status": "mfa_required",
+                "mfa_required": True,
+                "mfa_challenge_token": mfa_challenge.raw_token,
+                "expires_in_seconds": mfa_challenge.expires_in_seconds,
+            },
         )
 
+    assert created is not None
     response = JSONResponse(
         status_code=200,
         content={

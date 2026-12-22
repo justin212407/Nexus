@@ -41,6 +41,10 @@ CONTROL_REQUIRED_TABLES: frozenset[str] = frozenset(
         "admin_sessions",
         "outbound_deliveries",
         "tenant_quota_events",
+        "user_totp",
+        "user_totp_recovery_codes",
+        "user_oidc_identities",
+        "mfa_challenges",
     }
 )
 

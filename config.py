@@ -87,6 +87,16 @@ class Settings(BaseSettings):
     LOGIN_LOCKOUT_MINUTES: int = 15
     APP_PUBLIC_SCHEME: str = "https"
 
+    # -- MFA (TOTP) & OIDC SSO --
+    OIDC_ENABLED: bool = False
+    OIDC_GOOGLE_CLIENT_ID: str = ""
+    OIDC_GOOGLE_CLIENT_SECRET: str = ""
+    OIDC_MICROSOFT_CLIENT_ID: str = ""
+    OIDC_MICROSOFT_CLIENT_SECRET: str = ""
+    OIDC_MICROSOFT_TENANT: str = "common"
+    MFA_CHALLENGE_TTL_SECONDS: int = 300
+    TOTP_ISSUER: str = "NEXUS"
+
     # -- Durable jobs & worker --
     JOB_MAX_CONCURRENCY: int = 2
     JOB_LEASE_SECONDS: int = 120

@@ -165,13 +165,14 @@ def test_control_and_tenant_migrations_are_idempotent_and_report_versions(tmp_pa
     first = migrate_control_db(fresh_control)
     second = migrate_control_db(fresh_control)
 
-    assert first.applied == ("0001_initial", "0002_admin_sessions")
-    assert first.current_version == "0002_admin_sessions"
+    assert first.applied == ("0001_initial", "0002_admin_sessions", "0003_jobs_backoff")
+    assert first.current_version == "0003_jobs_backoff"
     assert second.applied == ()
-    assert second.current_version == "0002_admin_sessions"
+    assert second.current_version == "0003_jobs_backoff"
     assert get_applied_migrations(fresh_control) == [
         "0001_initial",
         "0002_admin_sessions",
+        "0003_jobs_backoff",
     ]
 
     fresh_tenant = tmp_path / "fresh_tenant.db"
@@ -263,7 +264,7 @@ def test_migrations_cli_runs_and_reports_versions(capsys):
     output = json.loads(capsys.readouterr().out)
 
     assert exit_code == 0
-    assert output["control"]["current_version"] == "0002_admin_sessions"
+    assert output["control"]["current_version"] == "0003_jobs_backoff"
     assert output["tenants"][tenant_a.id]["current_version"] == "0001_initial"
 
 
@@ -640,7 +641,7 @@ def test_host_middleware_routes_by_subdomain_and_verified_custom_domain_and_rese
 def test_init_db_migrates_control_and_existing_tenants():
     tenant_a, _ = create_tenant("init-alpha", "Init Alpha")
     summary = init_db()
-    assert summary["control"].current_version == "0002_admin_sessions"
+    assert summary["control"].current_version == "0003_jobs_backoff"
     assert summary["tenants"][tenant_a.id].current_version == "0001_initial"
     assert control_database_path().exists()
 
@@ -766,24 +767,30 @@ def test_legacy_database_migrates_into_empty_default_tenant(monkeypatch, tmp_pat
         assert briefs[0]["ticket_id"] == "legacy-1"
 
 
-def test_webhook_in_flight_dedup_is_scoped_per_tenant(monkeypatch):
+def test_webhook_in_flight_dedup_is_scoped_per_tenant(monkeypatch, tmp_path):
+    import base64
+    import hashlib
+    import hmac
     import json as json_mod
-    from api import webhook
+    import os
+    from jobs.queue import get_job_by_ticket
+    from tenants.secrets import save_tenant_secret
 
-    tenant_a, _ = create_tenant("hook-alpha", "Hook Alpha")
-    tenant_b, _ = create_tenant("hook-beta", "Hook Beta")
-
-    scheduled = []
-
-    def fake_add_task(self, func, *args, **kwargs):
-        scheduled.append((args, kwargs))
-
-    monkeypatch.setattr(webhook.BackgroundTasks, "add_task", fake_add_task)
+    master_key_path = tmp_path / "webhook_master.key"
+    master_key_path.write_text(
+        f"{base64.b64encode(os.urandom(32)).decode('ascii')}\n",
+        encoding="utf-8",
+    )
+    os.chmod(master_key_path, 0o600)
+    monkeypatch.setattr(settings, "NEXUS_MASTER_KEY_FILE", str(master_key_path))
     monkeypatch.setattr(settings, "BASE_DOMAIN", "example.com")
     monkeypatch.setattr(settings, "ALLOWED_HOSTS", "example.com,*.example.com")
     monkeypatch.setattr(settings, "DEMO_MODE", False)
-    monkeypatch.setattr(settings, "INTERCOM_WEBHOOK_SECRET", "test-secret")
-    webhook.active_ticket_runs.clear()
+
+    tenant_a, _ = create_tenant("hook-alpha", "Hook Alpha")
+    tenant_b, _ = create_tenant("hook-beta", "Hook Beta")
+    save_tenant_secret(tenant_a.id, "intercom_webhook", "secret-alpha-1")
+    save_tenant_secret(tenant_b.id, "intercom_webhook", "secret-beta-2")
 
     body_dict = {
         "data": {
@@ -797,38 +804,41 @@ def test_webhook_in_flight_dedup_is_scoped_per_tenant(monkeypatch):
         }
     }
     raw_body = json_mod.dumps(body_dict).encode()
-    import hashlib
-    import hmac
-
-    sig = "sha256=" + hmac.new(b"test-secret", raw_body, hashlib.sha256).hexdigest()
+    sig_a = "sha256=" + hmac.new(b"secret-alpha-1", raw_body, hashlib.sha256).hexdigest()
+    sig_b = "sha256=" + hmac.new(b"secret-beta-2", raw_body, hashlib.sha256).hexdigest()
 
     app = create_app()
     res_a = TestClient(app, base_url="http://hook-alpha.example.com").post(
         "/webhook/intercom",
         content=raw_body,
-        headers={"X-Hub-Signature-256": sig},
+        headers={"X-Hub-Signature-256": sig_a},
     )
     assert res_a.status_code == 200
     assert res_a.json()["status"] == "queued"
 
-    # Retry for Tenant A while in-flight -> duplicate_ignored
+    # Retry for Tenant A while queued -> duplicate_ignored
     res_a_retry = TestClient(app, base_url="http://hook-alpha.example.com").post(
         "/webhook/intercom",
         content=raw_body,
-        headers={"X-Hub-Signature-256": sig},
+        headers={"X-Hub-Signature-256": sig_a},
     )
     assert res_a_retry.status_code == 200
     assert res_a_retry.json()["status"] == "duplicate_ignored"
+    assert res_a_retry.json()["job_id"] == res_a.json()["job_id"]
 
-    # Same ticket_id for Tenant B while Tenant A is still in-flight -> queued!
+    # Same ticket_id for Tenant B while Tenant A is queued -> queued!
     res_b = TestClient(app, base_url="http://hook-beta.example.com").post(
         "/webhook/intercom",
         content=raw_body,
-        headers={"X-Hub-Signature-256": sig},
+        headers={"X-Hub-Signature-256": sig_b},
     )
     assert res_b.status_code == 200
     assert res_b.json()["status"] == "queued"
-    assert len(scheduled) == 2
-    assert scheduled[0][1]["tenant_id"] == tenant_a.id
-    assert scheduled[1][1]["tenant_id"] == tenant_b.id
-    webhook.active_ticket_runs.clear()
+
+    job_a = get_job_by_ticket(tenant_a.id, "shared-hook-ticket")
+    job_b = get_job_by_ticket(tenant_b.id, "shared-hook-ticket")
+    assert job_a is not None
+    assert job_b is not None
+    assert job_a.id != job_b.id
+    assert job_a.tenant_id == tenant_a.id
+    assert job_b.tenant_id == tenant_b.id

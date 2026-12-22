@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from contextlib import AsyncExitStack
 import datetime
 import hashlib
 import hmac
@@ -490,12 +491,17 @@ async def run_load_test(
     )
     timeout = httpx.Timeout(connect=10.0, read=None, write=10.0, pool=10.0)
 
-    async with httpx.AsyncClient(
-        base_url=target_url,
-        transport=transport,
-        limits=limits,
-        timeout=timeout,
-    ) as client:
+    async with AsyncExitStack() as stack:
+        if in_process and app is not None and hasattr(app, "router"):
+            await stack.enter_async_context(app.router.lifespan_context(app))
+        client = await stack.enter_async_context(
+            httpx.AsyncClient(
+                base_url=target_url,
+                transport=transport,
+                limits=limits,
+                timeout=timeout,
+            )
+        )
         stop_event = asyncio.Event()
         ready_events = [asyncio.Event() for _ in range(sse_clients)]
         sse_tasks = [

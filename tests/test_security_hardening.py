@@ -86,13 +86,6 @@ def test_local_demo_bypass_works_only_when_enabled(monkeypatch, tmp_path):
         LOCAL_DEV_BYPASS=True,
         DEMO_MODE=True,
     )
-    captured = {}
-
-    def fake_add_task(self, func, *args, **kwargs):
-        captured["func"] = func
-        captured["args"] = args
-
-    monkeypatch.setattr(webhook.BackgroundTasks, "add_task", fake_add_task)
     monkeypatch.setattr(webhook.db_ops, "ticket_exists", lambda ticket_id: False)
 
     client = TestClient(create_app())
@@ -105,8 +98,10 @@ def test_local_demo_bypass_works_only_when_enabled(monkeypatch, tmp_path):
     )
 
     assert response.status_code == 200
-    assert response.json()["status"] == "queued"
-    assert captured["func"] is webhook.run_pipeline
+    payload = response.json()
+    assert payload["status"] == "queued"
+    assert payload["ticket_id"] == "ticket_checkout"
+    assert payload["job_id"].startswith("job_")
 
 
 def test_production_rejects_demo_secret(monkeypatch, tmp_path):
@@ -304,15 +299,16 @@ def test_rate_limit_skips_readiness(monkeypatch, tmp_path):
 
 def test_ready_reports_dependencies(monkeypatch, tmp_path):
     configure(monkeypatch, tmp_path, READY_MIN_FREE_BYTES=1)
-    client = TestClient(create_app())
-
-    response = client.get("/ready")
+    with TestClient(create_app()) as client:
+        response = client.get("/ready")
 
     assert response.status_code == 200
     payload = response.json()
     assert payload["status"] == "ready"
     assert payload["checks"]["database"]["ok"] is True
-    assert payload["checks"]["worker"] == {"ok": True, "detail": "inline"}
+    assert payload["checks"]["worker"]["ok"] is True
+    assert payload["checks"]["worker"]["detail"] == "running"
+    assert payload["checks"]["worker"]["running"] is True
     assert "path" not in json.dumps(payload).lower()
 
 

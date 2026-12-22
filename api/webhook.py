@@ -8,7 +8,7 @@ import traceback
 from contextlib import nullcontext
 from typing import Set
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request
 
 from api.stream import broadcast
 from config import settings
@@ -18,22 +18,31 @@ from integrations.providers import (
     check_tenant_sources_health,
     load_tenant_config,
 )
+from jobs.queue import enqueue_job, ticket_to_job_payload
+from jobs.worker import job_worker
 from models.ticket import TicketContext
 from pipeline.graph import nexus_graph
 from pipeline.state import TenantConfig
 from tenants.context import get_current_tenant, tenant_context
-from tenants.errors import TenantError
-from tenants.secrets import redact_secret_value
+from tenants.errors import TenantError, TenantNotFoundError, TenantStatusError
+from tenants.secrets import SecretError, get_tenant_secret, redact_secret_value
+from tenants.service import USABLE_TENANT_STATUSES
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
 
-# In-memory dedup store keyed by (tenant_id, ticket_id) when tenant context is bound
-# (and accepting bare ticket_id strings for legacy single-tenant tests).
+# Backwards-compatible in-memory set retained for legacy direct run_pipeline tests.
+# Durable webhook deduplication is enforced in SQLite via jobs UNIQUE(tenant_id, ticket_id).
 active_ticket_runs: Set[tuple[str, str] | str] = set()
-
-# Optional lock for concurrent access safety
 ticket_lock = asyncio.Lock()
+
+
+class PipelineExecutionError(RuntimeError):
+    """Redacted pipeline execution error raised to the durable job worker."""
+
+    def __init__(self, message: str, *, sse_emitted: bool = True) -> None:
+        super().__init__(message)
+        self.sse_emitted = sse_emitted
 
 
 def _active_run_key(ticket_id: str, tenant_id: str | None = None) -> tuple[str, str] | str:
@@ -46,25 +55,65 @@ def _active_run_key(ticket_id: str, tenant_id: str | None = None) -> tuple[str, 
     return ticket_id
 
 
+def _is_multitenant_mode() -> bool:
+    return bool(settings.PRODUCTION_MODE or settings.BASE_DOMAIN.strip())
+
+
 def demo_bypass_allowed() -> bool:
     """Allow the local demo bypass only outside production and without a base domain."""
     return bool(
         settings.DEMO_MODE
         and settings.LOCAL_DEV_BYPASS
-        and not settings.BASE_DOMAIN
+        and not settings.BASE_DOMAIN.strip()
         and not settings.PRODUCTION_MODE
     )
 
 
-def verify_hmac(body: bytes, signature: str) -> bool:
-    if settings.PRODUCTION_MODE and settings.INTERCOM_WEBHOOK_SECRET in (
-        "",
-        "demo_secret",
-    ):
+def _resolve_webhook_secret(tenant_id: str | None) -> str | None:
+    """Resolve the HMAC secret for the active tenant.
+
+    In multi-tenant or production mode, always requires that tenant's encrypted
+    ``intercom_webhook`` secret and fails closed when missing or unreadable.
+    In local single-tenant mode, falls back to ``settings.INTERCOM_WEBHOOK_SECRET``
+    when the default tenant has no stored ``intercom_webhook`` secret.
+    """
+    if tenant_id:
+        try:
+            tenant_secret = get_tenant_secret(tenant_id, "intercom_webhook")
+        except SecretError as exc:
+            logger.warning(
+                "Unable to decrypt intercom_webhook secret tenant_id=%s error=%s",
+                tenant_id,
+                type(exc).__name__,
+            )
+            return None
+
+        if tenant_secret and tenant_secret.strip():
+            cleaned = tenant_secret.strip()
+            if settings.PRODUCTION_MODE and cleaned == "demo_secret":
+                return None
+            return cleaned
+
+    if _is_multitenant_mode():
+        return None
+
+    fallback = (settings.INTERCOM_WEBHOOK_SECRET or "").strip()
+    if not fallback:
+        return None
+    if settings.PRODUCTION_MODE and fallback == "demo_secret":
+        return None
+    return fallback
+
+
+def verify_hmac(body: bytes, signature: str, *, secret: str | None = None) -> bool:
+    resolved_secret = settings.INTERCOM_WEBHOOK_SECRET if secret is None else secret
+    if not resolved_secret:
+        return False
+    if settings.PRODUCTION_MODE and resolved_secret in ("", "demo_secret"):
         return False
 
     expected = hmac.new(
-        settings.INTERCOM_WEBHOOK_SECRET.encode(),
+        resolved_secret.encode("utf-8"),
         body,
         hashlib.sha256,
     ).hexdigest()
@@ -75,8 +124,21 @@ def verify_hmac(body: bytes, signature: str) -> bool:
     )
 
 
+def verify_tenant_webhook_signature(
+    body: bytes,
+    signature: str,
+    *,
+    tenant_id: str | None,
+) -> bool:
+    """Verify an Intercom webhook signature against the resolved tenant secret."""
+    resolved_secret = _resolve_webhook_secret(tenant_id)
+    if not resolved_secret:
+        return False
+    return verify_hmac(body, signature, secret=resolved_secret)
+
+
 def check_coral_sources_health(tenant_config: TenantConfig | None = None) -> dict:
-    """Check availability of configured signal sources.
+    """Check availability of configured signal sources without blocking probes.
 
     Returns:
         {
@@ -87,9 +149,9 @@ def check_coral_sources_health(tenant_config: TenantConfig | None = None) -> dic
 
     In DEMO_MODE, returns mocked health for all 4 demo fixture sources.
     In live mode, reports only real configured direct-adapter sources
-    (intercom, sentry, github) without claiming Slack or Linear.
+    (intercom, sentry, github) from the already-loaded tenant configuration
+    without running per-ticket subprocess or network health probes.
     """
-    # In demo mode, assume all demo fixture sources are available
     if settings.DEMO_MODE:
         return {
             "available_sources": ["sentry", "slack", "github", "linear"],
@@ -132,14 +194,21 @@ async def _emit_sse(event: dict, tenant_id: str | None) -> None:
         await broadcast(event)
 
 
-async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
-    """
-    Executes the Nexus graph pipeline for a ticket.
-    Sends SSE lifecycle events:
+async def run_pipeline(
+    ticket: TicketContext,
+    tenant_id: str | None = None,
+    *,
+    raise_on_error: bool = False,
+):
+    """Execute the Nexus graph pipeline for a ticket inside tenant context.
+
+    Emits tenant-scoped SSE lifecycle events:
     - started
     - sources_checked
-    - completed
-    - error
+    - coral_done
+    - signal_done
+    - synthesis_done
+    - completed (or error)
     """
     run_key = _active_run_key(ticket.ticket_id, tenant_id=tenant_id)
     ctx_manager = tenant_context(tenant_id) if tenant_id else nullcontext()
@@ -149,34 +218,44 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
         with ctx_manager:
             try:
                 # START EVENT
-                await _emit_sse({
-                    "event": "started",
-                    "ticket_id": ticket.ticket_id,
-                    "customer_email": ticket.customer_email,
-                    "message_body": ticket.message_body,
-                    "environment": "demo" if settings.DEMO_MODE else "live",
-                    "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-                }, tenant_id)
+                await _emit_sse(
+                    {
+                        "event": "started",
+                        "ticket_id": ticket.ticket_id,
+                        "customer_email": ticket.customer_email,
+                        "message_body": ticket.message_body,
+                        "environment": "demo" if settings.DEMO_MODE else "live",
+                        "timestamp": datetime.datetime.now(
+                            datetime.timezone.utc
+                        ).isoformat(),
+                    },
+                    tenant_id,
+                )
 
                 if not settings.DEMO_MODE:
                     resolved_tenant_id = tenant_id
                     if resolved_tenant_id is None:
                         active_tenant = get_current_tenant()
                         resolved_tenant_id = (
-                            active_tenant.tenant_id if active_tenant is not None else None
+                            active_tenant.tenant_id
+                            if active_tenant is not None
+                            else None
                         )
                     if resolved_tenant_id:
                         tenant_config = load_tenant_config(resolved_tenant_id)
 
-                # CHECK SOURCES HEALTH
+                # CHECK SOURCES HEALTH (fast config inspection, no hot-path probes)
                 health = check_coral_sources_health(tenant_config=tenant_config)
-                await _emit_sse({
-                    "event": "sources_checked",
-                    "ticket_id": ticket.ticket_id,
-                    "available_sources": health["available_sources"],
-                    "source_count": health["count"],
-                    "healthy": health["healthy"],
-                }, tenant_id)
+                await _emit_sse(
+                    {
+                        "event": "sources_checked",
+                        "ticket_id": ticket.ticket_id,
+                        "available_sources": health["available_sources"],
+                        "source_count": health["count"],
+                        "healthy": health["healthy"],
+                    },
+                    tenant_id,
+                )
 
                 # Run graph
                 invoke_payload: dict = {"ticket": ticket}
@@ -185,11 +264,14 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
 
                 final_state = await nexus_graph.ainvoke(invoke_payload)
 
-                await _emit_sse({
-                    "event": "coral_done",
-                    "ticket_id": ticket.ticket_id,
-                    "row_count": len(final_state.get("result_set", [])),
-                }, tenant_id)
+                await _emit_sse(
+                    {
+                        "event": "coral_done",
+                        "ticket_id": ticket.ticket_id,
+                        "row_count": len(final_state.get("result_set", [])),
+                    },
+                    tenant_id,
+                )
 
                 signals_found = []
                 if getattr(final_state.get("sentry_signal"), "found", False):
@@ -201,27 +283,56 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
                 if getattr(final_state.get("linear_signal"), "found", False):
                     signals_found.append("linear")
 
-                await _emit_sse({
-                    "event": "signal_done",
-                    "ticket_id": ticket.ticket_id,
-                    "signals_found": signals_found,
-                }, tenant_id)
+                await _emit_sse(
+                    {
+                        "event": "signal_done",
+                        "ticket_id": ticket.ticket_id,
+                        "signals_found": signals_found,
+                    },
+                    tenant_id,
+                )
 
                 brief = final_state.get("brief")
+                persisted_brief: dict | None = None
+                try:
+                    persisted_brief = db_ops.get_brief_by_ticket_id(ticket.ticket_id)
+                except Exception:
+                    persisted_brief = None
 
-                await _emit_sse({
-                    "event": "synthesis_done",
-                    "ticket_id": ticket.ticket_id,
-                    "confidence_pct": brief.confidence_pct if brief else 0,
-                    "root_cause": brief.root_cause if brief else "unknown",
-                }, tenant_id)
+                completed_brief = (
+                    persisted_brief
+                    if persisted_brief is not None
+                    else (brief.model_dump() if brief else None)
+                )
+
+                await _emit_sse(
+                    {
+                        "event": "synthesis_done",
+                        "ticket_id": ticket.ticket_id,
+                        "confidence_pct": (
+                            completed_brief.get("confidence_pct", 0)
+                            if isinstance(completed_brief, dict)
+                            else 0
+                        ),
+                        "root_cause": (
+                            completed_brief.get("root_cause", "unknown")
+                            if isinstance(completed_brief, dict)
+                            else "unknown"
+                        ),
+                    },
+                    tenant_id,
+                )
 
                 # SUCCESS EVENT
-                await _emit_sse({
-                    "event": "completed",
-                    "ticket_id": ticket.ticket_id,
-                    "brief": brief.model_dump() if brief else None,
-                }, tenant_id)
+                await _emit_sse(
+                    {
+                        "event": "completed",
+                        "ticket_id": ticket.ticket_id,
+                        "brief": completed_brief,
+                    },
+                    tenant_id,
+                )
+                return final_state
 
             except Exception as e:
                 # ERROR EVENT
@@ -235,35 +346,38 @@ async def run_pipeline(ticket: TicketContext, tenant_id: str | None = None):
                     safe_error,
                     safe_tb,
                 )
-                await _emit_sse({
-                    "event": "error",
-                    "ticket_id": ticket.ticket_id,
-                    "message": safe_error,
-                }, tenant_id)
+                await _emit_sse(
+                    {
+                        "event": "error",
+                        "ticket_id": ticket.ticket_id,
+                        "message": safe_error,
+                    },
+                    tenant_id,
+                )
+                if raise_on_error:
+                    raise PipelineExecutionError(
+                        safe_error,
+                        sse_emitted=True,
+                    ) from e
 
     finally:
-        # Cleanup dedup state
         async with ticket_lock:
             active_ticket_runs.discard(run_key)
             active_ticket_runs.discard(ticket.ticket_id)
-        logger.info(f"Pipeline cleanup completed for ticket {ticket.ticket_id}")
+        logger.info("Pipeline cleanup completed for ticket %s", ticket.ticket_id)
 
 
 @router.post("/webhook/intercom")
-async def intercom_webhook(
-    request: Request,
-    background_tasks: BackgroundTasks,
-):
-    """
-    Intercom webhook entrypoint.
+async def intercom_webhook(request: Request):
+    """Per-tenant Intercom webhook ingress backed by the durable SQLite jobs queue.
 
     Responsibilities:
-    - Verify HMAC signature
-    - Parse webhook payload
-    - Deduplicate retries
-    - Schedule async pipeline execution
+    - Enforce body size limit and active tenant host context
+    - Verify per-tenant Intercom HMAC-SHA256 signature before parsing or enqueueing
+    - Parse and validate TicketContext payload
+    - Deduplicate already-processed tickets and in-flight/queued retries
+    - Enqueue a durable job and wake the in-process worker immediately
     """
-
     body = await request.body()
     if len(body) > settings.MAX_REQUEST_BYTES:
         raise HTTPException(
@@ -271,10 +385,18 @@ async def intercom_webhook(
             detail="Request body too large",
         )
 
-    signature = request.headers.get(
-        "X-Hub-Signature-256",
-        "",
-    )
+    current_tenant = get_current_tenant()
+    if (
+        current_tenant is None
+        or not current_tenant.tenant_id
+        or current_tenant.status not in USABLE_TENANT_STATUSES
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Tenant not found",
+        )
+
+    signature = request.headers.get("X-Hub-Signature-256", "")
 
     if signature == "sha256=demo_bypass":
         if not demo_bypass_allowed():
@@ -282,7 +404,11 @@ async def intercom_webhook(
                 status_code=401,
                 detail="Invalid signature",
             )
-    elif not verify_hmac(body, signature):
+    elif not verify_tenant_webhook_signature(
+        body,
+        signature,
+        tenant_id=current_tenant.tenant_id,
+    ):
         raise HTTPException(
             status_code=401,
             detail="Invalid signature",
@@ -290,7 +416,6 @@ async def intercom_webhook(
 
     try:
         payload = json.loads(body)
-
     except json.JSONDecodeError:
         raise HTTPException(
             status_code=400,
@@ -299,69 +424,68 @@ async def intercom_webhook(
 
     try:
         item = payload["data"]["item"]
+        raw_ticket_id = item["id"]
+        if raw_ticket_id is None:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing required field: id",
+            )
+        cleaned_ticket_id = str(raw_ticket_id).strip()
+        if not cleaned_ticket_id:
+            raise HTTPException(
+                status_code=400,
+                detail="Missing required field: id",
+            )
 
         ticket = TicketContext(
-            ticket_id=str(item["id"]),
-
+            ticket_id=cleaned_ticket_id,
             customer_email=item["user"]["email"],
-
-            message_body=item[
-                "conversation_message"
-            ]["body"],
-
-            created_at=datetime.datetime.fromisoformat(
-                item["created_at"]
-            ),
-
-            priority=item.get(
-                "priority",
-                "normal",
-            ),
-
+            message_body=item["conversation_message"]["body"],
+            created_at=datetime.datetime.fromisoformat(item["created_at"]),
+            priority=item.get("priority", "normal"),
             tags=[
                 tag["name"]
                 for tag in (item.get("tags") or {}).get("tags", [])
             ],
         )
-
-    except KeyError as e:
+    except HTTPException:
+        raise
+    except (KeyError, TypeError, ValueError) as e:
         raise HTTPException(
             status_code=400,
             detail=f"Missing required field: {e}",
         )
 
-    current_tenant = get_current_tenant()
-    current_tenant_id = current_tenant.tenant_id if current_tenant is not None else None
-    run_key = _active_run_key(ticket.ticket_id, tenant_id=current_tenant_id)
+    if db_ops.ticket_exists(ticket.ticket_id):
+        return {
+            "status": "already_processed",
+            "ticket_id": ticket.ticket_id,
+        }
 
-    # DEDUP CHECK
-    async with ticket_lock:
+    try:
+        job, created = enqueue_job(
+            current_tenant.tenant_id,
+            ticket.ticket_id,
+            ticket_to_job_payload(ticket),
+        )
+    except (TenantNotFoundError, TenantStatusError):
+        raise HTTPException(
+            status_code=404,
+            detail="Tenant not found",
+        )
 
-        if db_ops.ticket_exists(ticket.ticket_id):
-            return {
-                "status": "already_processed",
-                "ticket_id": ticket.ticket_id,
-            }
+    if not created:
+        return {
+            "status": "duplicate_ignored",
+            "ticket_id": ticket.ticket_id,
+            "job_id": job.id,
+        }
 
-        # Intercom retry detected
-        if run_key in active_ticket_runs or ticket.ticket_id in active_ticket_runs:
-            return {
-                "status": "duplicate_ignored",
-                "ticket_id": ticket.ticket_id,
-            }
+    worker = getattr(request.app.state, "job_worker", None) or job_worker
+    worker.notify()
 
-        # Mark as active
-        active_ticket_runs.add(run_key)
-
-    # QUEUE PIPELINE (health check moved inside run_pipeline to keep webhook response fast)
-    background_tasks.add_task(
-        run_pipeline,
-        ticket,
-        tenant_id=current_tenant_id,
-    )
-
-    # Return response immediately
     return {
         "status": "queued",
         "ticket_id": ticket.ticket_id,
+        "job_id": job.id,
     }

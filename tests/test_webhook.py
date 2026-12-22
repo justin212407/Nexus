@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from api import webhook
+from jobs.queue import get_job, list_jobs, ticket_from_job_payload
 
 
 @pytest.fixture(autouse=True)
@@ -33,37 +34,27 @@ def test_webhook_rejects_bad_signature(client):
 
 
 def test_webhook_accepts_demo_bypass_and_schedules_task(client, monkeypatch):
-    captured = {}
-
-    def fake_add_task(self, func, *args, **kwargs):
-        captured["func"] = func
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-
-    monkeypatch.setattr(webhook.BackgroundTasks, "add_task", fake_add_task)
     monkeypatch.setattr(webhook.db_ops, "ticket_exists", lambda ticket_id: False)
 
     body = (Path(__file__).resolve().parents[1] / "mock_data" / "ticket_checkout.json").read_text()
     response = client.post(
         "/webhook/intercom",
-        data=body,
+        content=body,
         headers={"X-Hub-Signature-256": "sha256=demo_bypass"},
     )
 
     assert response.status_code == 200
-    assert response.json()["status"] == "queued"
-    assert captured["func"] is webhook.run_pipeline
-    assert captured["args"][0].ticket_id == "ticket_checkout"
+    data = response.json()
+    assert data["status"] == "queued"
+    assert data["ticket_id"] == "ticket_checkout"
+    job = get_job(data["job_id"])
+    assert job is not None
+    assert job.status == "queued"
+    assert job.ticket_id == "ticket_checkout"
+    assert ticket_from_job_payload(job.payload).ticket_id == "ticket_checkout"
 
 
 def test_webhook_accepts_null_tags_as_empty_list(client, monkeypatch):
-    captured = {}
-
-    def fake_add_task(self, func, *args, **kwargs):
-        captured["func"] = func
-        captured["args"] = args
-
-    monkeypatch.setattr(webhook.BackgroundTasks, "add_task", fake_add_task)
     monkeypatch.setattr(webhook.db_ops, "ticket_exists", lambda ticket_id: False)
 
     payload = json.loads(
@@ -73,24 +64,17 @@ def test_webhook_accepts_null_tags_as_empty_list(client, monkeypatch):
 
     response = client.post(
         "/webhook/intercom",
-        data=json.dumps(payload),
+        content=json.dumps(payload),
         headers={"X-Hub-Signature-256": "sha256=demo_bypass"},
     )
 
     assert response.status_code == 200
-    assert captured["func"] is webhook.run_pipeline
-    assert captured["args"][0].tags == []
+    job = get_job(response.json()["job_id"])
+    assert job is not None
+    assert ticket_from_job_payload(job.payload).tags == []
 
 
 def test_webhook_accepts_valid_hmac(client, monkeypatch):
-    captured = {}
-
-    def fake_add_task(self, func, *args, **kwargs):
-        captured["func"] = func
-        captured["args"] = args
-        captured["kwargs"] = kwargs
-
-    monkeypatch.setattr(webhook.BackgroundTasks, "add_task", fake_add_task)
     monkeypatch.setattr(webhook.db_ops, "ticket_exists", lambda ticket_id: False)
 
     body = (Path(__file__).resolve().parents[1] / "mock_data" / "ticket_login.json").read_text().encode()
@@ -98,13 +82,14 @@ def test_webhook_accepts_valid_hmac(client, monkeypatch):
 
     response = client.post(
         "/webhook/intercom",
-        data=body,
+        content=body,
         headers={"X-Hub-Signature-256": signature},
     )
 
     assert response.status_code == 200
-    assert captured["func"] is webhook.run_pipeline
-    assert captured["args"][0].ticket_id == "ticket_login"
+    job = get_job(response.json()["job_id"])
+    assert job is not None
+    assert job.ticket_id == "ticket_login"
 
 
 def test_webhook_rejects_invalid_json(client):
@@ -137,50 +122,42 @@ def test_webhook_rejects_missing_required_field(client, monkeypatch):
 
 
 def test_webhook_skips_already_processed_ticket(client, monkeypatch):
-    captured = {}
-
-    def fake_add_task(self, func, *args, **kwargs):
-        captured["scheduled"] = True
-
-    monkeypatch.setattr(webhook.BackgroundTasks, "add_task", fake_add_task)
     monkeypatch.setattr(webhook.db_ops, "ticket_exists", lambda ticket_id: True)
 
     body = (Path(__file__).resolve().parents[1] / "mock_data" / "ticket_payment.json").read_text()
     response = client.post(
         "/webhook/intercom",
-        data=body,
+        content=body,
         headers={"X-Hub-Signature-256": "sha256=demo_bypass"},
     )
 
     assert response.status_code == 200
     assert response.json()["status"] == "already_processed"
-    assert "scheduled" not in captured
+    assert list_jobs() == []
 
 
 def test_webhook_skips_active_duplicate_ticket(client, monkeypatch):
-    captured = {}
-
-    def fake_add_task(self, func, *args, **kwargs):
-        captured["scheduled"] = True
-
-    monkeypatch.setattr(webhook.BackgroundTasks, "add_task", fake_add_task)
     monkeypatch.setattr(webhook.db_ops, "ticket_exists", lambda ticket_id: False)
 
     body = (Path(__file__).resolve().parents[1] / "mock_data" / "ticket_checkout.json").read_text()
-    webhook.active_ticket_runs.add("ticket_checkout")
+    first = client.post(
+        "/webhook/intercom",
+        content=body,
+        headers={"X-Hub-Signature-256": "sha256=demo_bypass"},
+    )
+    assert first.status_code == 200
+    assert first.json()["status"] == "queued"
 
-    try:
-        response = client.post(
-            "/webhook/intercom",
-            data=body,
-            headers={"X-Hub-Signature-256": "sha256=demo_bypass"},
-        )
-    finally:
-        webhook.active_ticket_runs.discard("ticket_checkout")
+    second = client.post(
+        "/webhook/intercom",
+        content=body,
+        headers={"X-Hub-Signature-256": "sha256=demo_bypass"},
+    )
 
-    assert response.status_code == 200
-    assert response.json()["status"] == "duplicate_ignored"
-    assert "scheduled" not in captured
+    assert second.status_code == 200
+    assert second.json()["status"] == "duplicate_ignored"
+    assert second.json()["job_id"] == first.json()["job_id"]
+    assert len(list_jobs()) == 1
 
 
 @pytest.mark.asyncio

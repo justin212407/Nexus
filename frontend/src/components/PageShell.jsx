@@ -5,6 +5,69 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Separator } from "@/components/ui/separator";
 
+export const LEGAL_NAV_LINKS = [
+  { path: "/terms", label: "Terms" },
+  { path: "/privacy", label: "Privacy" },
+  { path: "/dpa", label: "DPA" },
+  { path: "/subprocessors", label: "Subprocessors" },
+  { path: "/security", label: "Security" },
+  { path: "/status", label: "Status" },
+];
+
+function navigateLink(event, path, onNavigate) {
+  if (
+    event.defaultPrevented ||
+    event.button !== 0 ||
+    event.metaKey ||
+    event.ctrlKey ||
+    event.shiftKey ||
+    event.altKey
+  ) {
+    return;
+  }
+  event.preventDefault();
+  if (typeof onNavigate === "function") {
+    onNavigate(path);
+    return;
+  }
+  if (window.location.pathname !== path) {
+    window.history.pushState(null, "", path);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }
+}
+
+export function LegalFooter({ onNavigate, extraLinks = null, compact = false }) {
+  return (
+    <footer
+      className={
+        compact
+          ? "border-t bg-card px-4 py-4 text-xs text-muted-foreground md:px-6"
+          : "border-t bg-card px-4 py-5 text-xs text-muted-foreground md:px-8"
+      }
+    >
+      <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-x-6 gap-y-2">
+        <span>NEXUS - Prepared by AI. Reviewed by you.</span>
+        <nav
+          aria-label="Legal and operational links"
+          className="flex flex-wrap items-center gap-x-4 gap-y-1.5"
+        >
+          {LEGAL_NAV_LINKS.map(({ path, label }) => (
+            <a
+              key={path}
+              href={path}
+              onClick={(event) => navigateLink(event, path, onNavigate)}
+              className="rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            >
+              {label}
+            </a>
+          ))}
+          {extraLinks}
+        </nav>
+      </div>
+    </footer>
+  );
+}
+
 export function AuthShell({
   title,
   subtitle,
@@ -63,6 +126,8 @@ export function AuthShell({
           )}
         </div>
       </main>
+
+      <LegalFooter compact />
     </div>
   );
 }
@@ -179,6 +244,8 @@ export function WorkspacePageShell({
         </div>
         {children}
       </main>
+
+      <LegalFooter onNavigate={onNavigate} compact />
     </div>
   );
 }

@@ -51,6 +51,7 @@ import ResetPassword from "./pages/ResetPassword";
 import Onboarding from "./pages/Onboarding";
 import Settings from "./pages/Settings";
 import Admin from "./pages/Admin";
+import Legal, { isLegalPublicPath } from "./pages/Legal";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -221,7 +222,7 @@ export default function App() {
       setUser(null);
       if (effectiveHostRole === "tenant" || tenantConfig?.multi_tenant) {
         const current = readPathname();
-        if (!isAuthPublicPath(current)) {
+        if (!isAuthPublicPath(current) && !isLegalPublicPath(current)) {
           setAuthNotice("Your session expired. Please sign in again.");
           navigatePath("/login", { replace: true });
         }
@@ -236,7 +237,8 @@ export default function App() {
       !bootstrapping &&
       effectiveHostRole === "tenant" &&
       !user &&
-      !isAuthPublicPath(pathname)
+      !isAuthPublicPath(pathname) &&
+      !isLegalPublicPath(pathname)
     ) {
       navigatePath("/login", { replace: true });
     }
@@ -319,6 +321,18 @@ export default function App() {
         adminUser={adminUser}
         onAdminLoginSuccess={handleAdminLoginSuccess}
         onAdminLogoutSuccess={handleAdminLogoutSuccess}
+      />
+    );
+  }
+
+  // Public legal, security, and pilot status routes (accessible on apex, tenant, and local hosts)
+  if (isLegalPublicPath(pathname)) {
+    return (
+      <Legal
+        pathname={pathname}
+        tenantConfig={tenantConfig}
+        user={user}
+        onNavigate={navigatePath}
       />
     );
   }

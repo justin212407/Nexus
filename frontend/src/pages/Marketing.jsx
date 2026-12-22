@@ -8,6 +8,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { Logo } from "@/components/Icon";
+import { LegalFooter } from "@/components/PageShell";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -217,27 +218,27 @@ export default function Marketing({ tenantConfig, onNavigate }) {
         </section>
       </main>
 
-      <footer className="border-t bg-card px-4 py-5 text-xs text-muted-foreground md:px-8">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2">
-          <span>NEXUS - Prepared by AI. Reviewed by you.</span>
-          <div className="flex items-center gap-4">
+      <LegalFooter
+        onNavigate={onNavigate}
+        extraLinks={
+          <>
             <button
               type="button"
               onClick={() => onNavigate("/signup")}
-              className="hover:text-foreground"
+              className="rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               Sign up
             </button>
             <button
               type="button"
               onClick={() => onNavigate("/reset-password")}
-              className="hover:text-foreground"
+              className="rounded-sm transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               Reset password
             </button>
-          </div>
-        </div>
-      </footer>
+          </>
+        }
+      />
     </div>
   );
 }

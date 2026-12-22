@@ -13,6 +13,8 @@ from fastapi.responses import StreamingResponse
 from api.history import dashboard_auth_required, require_dashboard_session
 from auth.sessions import AuthenticatedSession
 from tenants.context import get_current_tenant
+from tenants.errors import TenantError
+from tenants.quotas import DEFAULT_MAX_SSE_CONNECTIONS, get_tenant_quota_limits
 
 logger = logging.getLogger("nexus.stream")
 
@@ -95,6 +97,11 @@ async def event_generator(
                 subscribers_by_tenant.pop(resolved_tenant_id, None)
 
 
+def active_sse_connection_count(tenant_id: str) -> int:
+    """Return the number of active SSE connections for a single tenant."""
+    return len(subscribers_by_tenant.get(tenant_id, ()))
+
+
 @router.get("/stream")
 async def stream(
     session: AuthenticatedSession | None = Depends(require_dashboard_session),
@@ -111,6 +118,23 @@ async def stream(
             detail="Authentication required"
             if dashboard_auth_required()
             else "Tenant not found",
+        )
+
+    try:
+        max_connections = get_tenant_quota_limits(
+            resolved_tenant_id
+        ).max_sse_connections
+    except TenantError:
+        max_connections = DEFAULT_MAX_SSE_CONNECTIONS
+
+    if active_sse_connection_count(resolved_tenant_id) >= max_connections:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Maximum concurrent SSE connections exceeded "
+                f"({max_connections}) for this tenant"
+            ),
+            headers={"Retry-After": "30"},
         )
 
     return StreamingResponse(

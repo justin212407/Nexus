@@ -27,10 +27,25 @@ from tenants.errors import TenantError, TenantNotFoundError
 from tenants.slugs import validate_tenant_id
 
 SUPPORTED_SECRET_PROVIDERS: frozenset[str] = frozenset(
-    {"llm", "intercom", "sentry", "github", "intercom_webhook"}
+    {"llm", "intercom", "sentry", "github", "intercom_webhook", "slack"}
 )
 SUPPORTED_LLM_PROVIDERS: frozenset[str] = frozenset(
     {"anthropic", "openrouter", "openai_compatible"}
+)
+SUPPORTED_PLAN_TIERS: frozenset[str] = frozenset({"free", "pilot", "pro"})
+
+_BOOL_SETTINGS_KEYS: frozenset[str] = frozenset(
+    {
+        "outbound_intercom_enabled",
+        "outbound_slack_enabled",
+    }
+)
+_POSITIVE_INT_SETTINGS_KEYS: frozenset[str] = frozenset(
+    {
+        "daily_webhook_limit",
+        "monthly_ticket_limit",
+        "max_sse_connections",
+    }
 )
 ALLOWED_TENANT_SETTINGS_KEYS: frozenset[str] = frozenset(
     {
@@ -40,8 +55,19 @@ ALLOWED_TENANT_SETTINGS_KEYS: frozenset[str] = frozenset(
         "sentry_org",
         "github_repo",
         "intercom_workspace_id",
+        "outbound_intercom_enabled",
+        "outbound_slack_enabled",
+        "intercom_admin_id",
+        "slack_channel",
+        "plan_tier",
+        "daily_webhook_limit",
+        "monthly_ticket_limit",
+        "max_sse_connections",
     }
 )
+ALLOWED_SETTINGS_KEYS: frozenset[str] = ALLOWED_TENANT_SETTINGS_KEYS
+
+_MAX_QUOTA_LIMIT = 10_000_000
 
 CIPHERTEXT_VERSION = "v1"
 CIPHERTEXT_PREFIX = f"{CIPHERTEXT_VERSION}:"
@@ -56,6 +82,8 @@ _GITHUB_REPO_PATTERN = re.compile(
     r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})/[A-Za-z0-9._-]{1,100}\Z"
 )
 _INTERCOM_WORKSPACE_PATTERN = re.compile(r"\A[A-Za-z0-9._-]{1,100}\Z")
+_INTERCOM_ADMIN_ID_PATTERN = re.compile(r"\A[A-Za-z0-9._-]{1,100}\Z")
+_SLACK_CHANNEL_PATTERN = re.compile(r"\A#?[A-Za-z0-9][A-Za-z0-9._-]{0,79}\Z")
 _LLM_MODEL_PATTERN = re.compile(r"\A[^\x00-\x1f\x7f]{1,200}\Z")
 
 _SECRET_SETTING_MARKERS: tuple[str, ...] = (
@@ -594,12 +622,12 @@ def _looks_like_secret_key(key: str) -> bool:
     return any(marker in lowered for marker in _SECRET_SETTING_MARKERS)
 
 
-def validate_provider_settings_patch(patch: dict[str, Any]) -> dict[str, str | None]:
+def validate_provider_settings_patch(patch: dict[str, Any]) -> dict[str, Any]:
     """Validate a patch of non-secret tenant provider settings."""
     if not isinstance(patch, dict):
         raise InvalidTenantSettingsError("Tenant settings payload must be an object")
 
-    validated: dict[str, str | None] = {}
+    validated: dict[str, Any] = {}
     for raw_key, raw_value in patch.items():
         if not isinstance(raw_key, str):
             raise InvalidTenantSettingsError("Tenant setting keys must be strings")
@@ -613,6 +641,27 @@ def validate_provider_settings_patch(patch: dict[str, Any]) -> dict[str, str | N
 
         if raw_value is None:
             validated[key] = None
+            continue
+
+        if key in _BOOL_SETTINGS_KEYS:
+            if not isinstance(raw_value, bool):
+                raise InvalidTenantSettingsError(
+                    f"Tenant setting '{key}' must be a boolean"
+                )
+            validated[key] = raw_value
+            continue
+
+        if key in _POSITIVE_INT_SETTINGS_KEYS:
+            if (
+                not isinstance(raw_value, int)
+                or isinstance(raw_value, bool)
+                or raw_value <= 0
+                or raw_value > _MAX_QUOTA_LIMIT
+            ):
+                raise InvalidTenantSettingsError(
+                    f"Tenant setting '{key}' must be a positive integer"
+                )
+            validated[key] = raw_value
             continue
 
         if not isinstance(raw_value, str):
@@ -646,6 +695,25 @@ def validate_provider_settings_patch(patch: dict[str, Any]) -> dict[str, str | N
                     "intercom_workspace_id contains invalid characters"
                 )
             validated[key] = cleaned
+        elif key == "intercom_admin_id":
+            if not _INTERCOM_ADMIN_ID_PATTERN.fullmatch(cleaned):
+                raise InvalidTenantSettingsError(
+                    "intercom_admin_id contains invalid characters"
+                )
+            validated[key] = cleaned
+        elif key == "slack_channel":
+            if not _SLACK_CHANNEL_PATTERN.fullmatch(cleaned):
+                raise InvalidTenantSettingsError(
+                    "slack_channel must be a valid Slack channel name or ID"
+                )
+            validated[key] = cleaned
+        elif key == "plan_tier":
+            normalized_tier = cleaned.lower()
+            if normalized_tier not in SUPPORTED_PLAN_TIERS:
+                raise InvalidTenantSettingsError(
+                    "plan_tier must be one of: free, pilot, pro"
+                )
+            validated[key] = normalized_tier
 
     return validated
 
@@ -659,11 +727,33 @@ def _parse_settings_json(raw_json: str | None) -> dict[str, Any]:
         return {}
     if not isinstance(parsed, dict):
         return {}
-    return {
-        key: value
-        for key, value in parsed.items()
-        if key in ALLOWED_TENANT_SETTINGS_KEYS and isinstance(value, str) and value.strip()
-    }
+    result: dict[str, Any] = {}
+    for key, value in parsed.items():
+        if key not in ALLOWED_TENANT_SETTINGS_KEYS:
+            continue
+        if key in _BOOL_SETTINGS_KEYS:
+            if isinstance(value, bool):
+                result[key] = value
+        elif key in _POSITIVE_INT_SETTINGS_KEYS:
+            if (
+                isinstance(value, int)
+                and not isinstance(value, bool)
+                and 0 < value <= _MAX_QUOTA_LIMIT
+            ):
+                result[key] = value
+        elif isinstance(value, str) and value.strip():
+            result[key] = value
+    return result
+
+
+def _parse_raw_settings_dict(raw_json: str | None) -> dict[str, Any]:
+    if not raw_json:
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def get_tenant_provider_settings(
@@ -692,7 +782,7 @@ def get_tenant_provider_settings(
 def _update_settings_with_conn(
     conn: sqlite3.Connection,
     tenant_id: str,
-    validated_patch: dict[str, str | None],
+    validated_patch: dict[str, Any],
 ) -> dict[str, Any]:
     row = conn.execute(
         "SELECT settings_json, status FROM tenants WHERE id = ?",
@@ -701,6 +791,7 @@ def _update_settings_with_conn(
     if row is None or row["status"] == "deleted":
         raise TenantNotFoundError(f"Unknown tenant: {tenant_id}")
 
+    raw_existing = _parse_raw_settings_dict(row["settings_json"])
     current = _parse_settings_json(row["settings_json"])
     for key, value in validated_patch.items():
         if value is None:
@@ -708,12 +799,20 @@ def _update_settings_with_conn(
         else:
             current[key] = value
 
+    # Preserve internal non-provider keys (such as custom_domain_txt_token) on disk.
+    persisted = {
+        key: value
+        for key, value in raw_existing.items()
+        if key not in ALLOWED_TENANT_SETTINGS_KEYS
+    }
+    persisted.update(current)
+
     now = _utc_now()
     conn.execute(
         """UPDATE tenants
            SET settings_json = ?, updated_at = ?
            WHERE id = ?""",
-        (json.dumps(current, sort_keys=True), now, tenant_id),
+        (json.dumps(persisted, sort_keys=True), now, tenant_id),
     )
     return current
 

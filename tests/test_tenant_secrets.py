@@ -155,6 +155,7 @@ def test_encryption_roundtrip_all_providers_and_ciphertext_opaque_in_sqlite(secr
         "sentry": "sntrys_supersecret_sentry_token_778",
         "github": "github_pat_11ABCDEF_secret_github_token_554",
         "intercom_webhook": "whsec_very_long_intercom_hmac_signing_key_889",
+        "slack": "slack-bot-test-token-1234567890-roundtrip",
     }
     assert set(provider_values.keys()) == set(SUPPORTED_SECRET_PROVIDERS)
 

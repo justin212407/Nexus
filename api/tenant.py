@@ -16,14 +16,19 @@ import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from api.stream import active_sse_connection_count
 from auth.audit import record_audit_event
 from auth.dependencies import AuthenticatedSession, require_csrf, require_session
 from auth.rate_limit import get_client_ip
 from auth.sessions import format_utc, utc_now
 from config import settings
 from db.control import get_control_session
+from integrations.outbound import list_outbound_deliveries
 from security.hosts import normalize_host
 from tenants.context import get_current_tenant
+from tenants.errors import TenantNotFoundError
+from tenants.quotas import get_tenant_quota_limits, get_tenant_quota_usage
+from tenants.secrets import get_tenant_provider_settings
 from tenants.service import get_tenant_by_id
 
 logger = logging.getLogger("nexus.tenant.api")
@@ -355,6 +360,48 @@ async def resolve_txt_records(record_name: str) -> list[str]:
 async def get_tenant_config(request: Request):
     """Return safe public host role and tenant branding config before login."""
     return _build_public_config(request)
+
+
+@router.get("/tenant/usage")
+async def get_tenant_usage(
+    deliveries_limit: int = 20,
+    session: AuthenticatedSession = Depends(require_session),
+):
+    """Return authenticated tenant-scoped plan limits, usage counts, flags, and receipts."""
+    try:
+        provider_settings = get_tenant_provider_settings(session.tenant_id)
+        limits = get_tenant_quota_limits(session.tenant_id)
+        quota_usage = get_tenant_quota_usage(session.tenant_id)
+    except TenantNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Tenant not found") from exc
+
+    bounded_limit = max(1, min(int(deliveries_limit), 100))
+    deliveries = list_outbound_deliveries(session.tenant_id, limit=bounded_limit)
+    active_sse = active_sse_connection_count(session.tenant_id)
+
+    return {
+        "tenant_id": session.tenant_id,
+        "plan_tier": limits.plan_tier,
+        "limits": {
+            "daily_webhook_limit": limits.daily_webhook_limit,
+            "monthly_ticket_limit": limits.monthly_ticket_limit,
+            "max_sse_connections": limits.max_sse_connections,
+        },
+        "usage": {
+            "daily_webhooks": quota_usage["daily_webhooks"],
+            "monthly_tickets": quota_usage["monthly_tickets"],
+            "active_sse_connections": active_sse,
+        },
+        "feature_flags": {
+            "outbound_intercom_enabled": (
+                provider_settings.get("outbound_intercom_enabled") is True
+            ),
+            "outbound_slack_enabled": (
+                provider_settings.get("outbound_slack_enabled") is True
+            ),
+        },
+        "outbound_deliveries": deliveries,
+    }
 
 
 @router.get("/admin/config")

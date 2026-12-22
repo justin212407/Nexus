@@ -5,31 +5,37 @@ from __future__ import annotations
 import asyncio
 import base64
 import datetime
+import gzip
 import hashlib
 import hmac
 import json
 import logging
 import os
 import sqlite3
+import time
 from datetime import timedelta, timezone
 
 import httpx
 import pytest
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 from agents import dispatch_agent
+from api import onboarding as onboarding_api
 from api import stream as stream_api
 from api import webhook as webhook_api
 from auth.passwords import hash_password
 from auth.rate_limit import reset_auth_rate_limits
-from auth.sessions import create_session, format_utc, utc_now
+from auth.sessions import create_session, format_utc, utc_now, validate_session_token
 from config import settings
 from db import ops
 from db.control import get_control_session
 from db.session import init_db
 from integrations import outbound as outbound_mod
 from integrations.outbound import (
+    compute_delivery_payload_hash,
     list_outbound_deliveries,
+    reserve_outbound_delivery,
     send_intercom_internal_note,
     send_slack_escalation,
 )
@@ -42,17 +48,23 @@ from tenants.quotas import (
     check_and_record_webhook_quota,
     get_tenant_quota_limits,
     get_tenant_quota_usage,
+    update_tenant_quota_settings,
 )
 from tenants.secrets import (
     InvalidTenantSettingsError,
     get_tenant_provider_settings,
+    get_tenant_secret,
     save_tenant_secret,
     update_tenant_provider_settings,
 )
 from tenants.service import create_tenant
 
 
-def _make_ticket(ticket_id: str, email: str = "sarah@acme.test", body: str = "Checkout failed") -> TicketContext:
+def _make_ticket(
+    ticket_id: str,
+    email: str = "sarah@acme.test",
+    body: str = "Checkout failed",
+) -> TicketContext:
     return TicketContext(
         ticket_id=ticket_id,
         customer_email=email,
@@ -122,6 +134,7 @@ def live_env(monkeypatch, tmp_path):
     reset_auth_rate_limits()
     stream_api.subscribers_by_tenant.clear()
     monkeypatch.setattr(outbound_mod, "_http_transport", None)
+    monkeypatch.setattr(onboarding_api, "_http_transport", None)
 
     key_path = tmp_path / "master.key"
     key_path.write_text(
@@ -152,12 +165,15 @@ def live_env(monkeypatch, tmp_path):
 
     stream_api.subscribers_by_tenant.clear()
     monkeypatch.setattr(outbound_mod, "_http_transport", None)
+    monkeypatch.setattr(onboarding_api, "_http_transport", None)
     reset_auth_rate_limits()
     clear_tenant_context()
 
 
-def test_outbound_settings_validation_and_defaults(live_env):
+def test_outbound_settings_validation_and_operator_quota_separation(live_env):
+    app = live_env
     tenant, _ = create_tenant("flags-co", "Flags Co")
+    _, session = _create_user_session(tenant.id, "owner@flags-co.test")
 
     # Defaults are strictly off and free-tier quotas apply.
     initial = get_tenant_provider_settings(tenant.id)
@@ -169,7 +185,7 @@ def test_outbound_settings_validation_and_defaults(live_env):
     assert limits.monthly_ticket_limit == 1000
     assert limits.max_sse_connections == 25
 
-    # Valid updates work and preserve types.
+    # Tenant self-service settings update outbound flags & channels cleanly.
     updated = update_tenant_provider_settings(
         tenant.id,
         {
@@ -177,29 +193,72 @@ def test_outbound_settings_validation_and_defaults(live_env):
             "outbound_slack_enabled": False,
             "intercom_admin_id": "adm_42",
             "slack_channel": "#ops-alerts",
-            "plan_tier": "pilot",
-            "daily_webhook_limit": 400,
-            "monthly_ticket_limit": 2000,
-            "max_sse_connections": 12,
         },
     )
     assert updated["outbound_intercom_enabled"] is True
     assert updated["outbound_slack_enabled"] is False
     assert updated["intercom_admin_id"] == "adm_42"
     assert updated["slack_channel"] == "#ops-alerts"
-    assert updated["plan_tier"] == "pilot"
-    assert updated["daily_webhook_limit"] == 400
-    assert updated["monthly_ticket_limit"] == 2000
-    assert updated["max_sse_connections"] == 12
 
+    # Tenant self-service PUT /onboarding/settings MUST reject quota/tier edits!
+    client = TestClient(app, base_url="https://flags-co.example.com")
+    client.cookies.set(settings.SESSION_COOKIE_NAME, session.raw_token)
+    headers = {
+        "Origin": "https://flags-co.example.com",
+        "X-CSRF-Token": session.csrf_token,
+    }
+    for forbidden_patch in (
+        {"plan_tier": "pro"},
+        {"daily_webhook_limit": 999999},
+        {"monthly_ticket_limit": 999999},
+        {"max_sse_connections": 9999},
+    ):
+        resp = client.put("/onboarding/settings", json=forbidden_patch, headers=headers)
+        assert resp.status_code in (400, 422), (
+            f"Tenant must not self-edit {forbidden_patch}, got {resp.status_code}"
+        )
+
+    # Quotas remain unchanged at free-tier defaults.
+    assert get_tenant_quota_limits(tenant.id).plan_tier == "free"
+    assert get_tenant_quota_limits(tenant.id).daily_webhook_limit == 250
+
+    # Operator helper updates plan_tier and quota overrides cleanly.
+    quota_updated = update_tenant_quota_settings(
+        tenant.id,
+        {
+            "plan_tier": "pilot",
+            "daily_webhook_limit": 400,
+            "monthly_ticket_limit": 2000,
+            "max_sse_connections": 12,
+        },
+    )
+    assert quota_updated == {
+        "plan_tier": "pilot",
+        "daily_webhook_limit": 400,
+        "monthly_ticket_limit": 2000,
+        "max_sse_connections": 12,
+    }
     effective = get_tenant_quota_limits(tenant.id)
     assert effective.plan_tier == "pilot"
     assert effective.daily_webhook_limit == 400
     assert effective.monthly_ticket_limit == 2000
     assert effective.max_sse_connections == 12
 
-    # Clearing overrides falls back to pilot tier defaults.
-    update_tenant_provider_settings(
+    # Normal tenant self-service settings updates preserve operator-set quotas.
+    ok_resp = client.put(
+        "/onboarding/settings",
+        json={"slack_channel": "#ops-v2"},
+        headers=headers,
+    )
+    assert ok_resp.status_code == 200
+    assert ok_resp.json()["settings"]["slack_channel"] == "#ops-v2"
+    assert "plan_tier" not in ok_resp.json()["settings"]
+    still_effective = get_tenant_quota_limits(tenant.id)
+    assert still_effective.plan_tier == "pilot"
+    assert still_effective.daily_webhook_limit == 400
+
+    # Clearing operator overrides falls back to pilot tier defaults.
+    update_tenant_quota_settings(
         tenant.id,
         {
             "daily_webhook_limit": None,
@@ -213,20 +272,105 @@ def test_outbound_settings_validation_and_defaults(live_env):
     assert pilot_defaults.monthly_ticket_limit == 5000
     assert pilot_defaults.max_sse_connections == 50
 
-    # Invalid values are rejected.
-    invalid_patches = [
+    # Invalid tenant settings and invalid quota settings are rejected.
+    for bad_provider in (
         {"outbound_intercom_enabled": "true"},
         {"outbound_slack_enabled": 1},
+        {"slack_channel": "bad channel with spaces"},
+        {"intercom_admin_id": "../bad"},
+    ):
+        with pytest.raises(InvalidTenantSettingsError):
+            update_tenant_provider_settings(tenant.id, bad_provider)
+
+    for bad_quota in (
         {"plan_tier": "enterprise"},
         {"daily_webhook_limit": 0},
         {"monthly_ticket_limit": -5},
         {"max_sse_connections": True},
-        {"slack_channel": "bad channel with spaces"},
-        {"intercom_admin_id": "../bad"},
-    ]
-    for bad in invalid_patches:
+        {"slack_channel": "#wrong-helper"},
+    ):
         with pytest.raises(InvalidTenantSettingsError):
-            update_tenant_provider_settings(tenant.id, bad)
+            update_tenant_quota_settings(tenant.id, bad_quota)
+
+
+def test_onboarding_slack_secret_validation_save_and_status(live_env, monkeypatch):
+    app = live_env
+    tenant, _ = create_tenant("slack-onb", "Slack Onboard")
+    _, session = _create_user_session(tenant.id, "owner@slack-onb.test")
+
+    valid_token = "slack-bot-test-token-1112223334-valid"
+    bad_token = "slack-bot-test-token-0000000000-invalid"
+
+    def slack_auth_handler(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://slack.com/api/auth.test"
+        auth = request.headers.get("authorization", "")
+        if auth == f"Bearer {valid_token}":
+            return httpx.Response(
+                200,
+                json={
+                    "ok": True,
+                    "team": "Acme Workspace",
+                    "team_id": "T01ACME",
+                    "bot_id": "B01NEXUS",
+                },
+            )
+        return httpx.Response(
+            200,
+            json={"ok": False, "error": f"invalid_auth {bad_token}"},
+        )
+
+    monkeypatch.setattr(
+        onboarding_api,
+        "_http_transport",
+        httpx.MockTransport(slack_auth_handler),
+    )
+
+    client = TestClient(app, base_url="https://slack-onb.example.com")
+    client.cookies.set(settings.SESSION_COOKIE_NAME, session.raw_token)
+    headers = {
+        "Origin": "https://slack-onb.example.com",
+        "X-CSRF-Token": session.csrf_token,
+    }
+
+    # Initially Slack appears in onboarding status as unconfigured.
+    st_before = client.get("/onboarding/status")
+    assert st_before.status_code == 200
+    slack_before = next(
+        p for p in st_before.json()["providers"] if p["provider"] == "slack"
+    )
+    assert slack_before["configured"] is False
+
+    # Bad token is rejected (400) without leaking the token.
+    bad_resp = client.put(
+        "/onboarding/secrets/slack",
+        json={"secret": bad_token},
+        headers=headers,
+    )
+    assert bad_resp.status_code == 400
+    assert bad_token not in bad_resp.text
+    assert get_tenant_secret(tenant.id, "slack") is None
+
+    # Valid token validates via auth.test, encrypts/stores secret, and updates status.
+    ok_resp = client.put(
+        "/onboarding/secrets/slack",
+        json={"secret": valid_token, "slack_channel": "#onb-alerts"},
+        headers=headers,
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert ok_resp.json()["provider"] == "slack"
+    assert ok_resp.json()["configured"] is True
+    assert ok_resp.json()["metadata"]["team"] == "Acme Workspace"
+    assert valid_token not in ok_resp.text
+    assert get_tenant_secret(tenant.id, "slack") == valid_token
+    assert get_tenant_provider_settings(tenant.id)["slack_channel"] == "#onb-alerts"
+
+    st_after = client.get("/onboarding/status")
+    assert st_after.status_code == 200
+    slack_after = next(
+        p for p in st_after.json()["providers"] if p["provider"] == "slack"
+    )
+    assert slack_after["configured"] is True
+    assert slack_after["key_version"] == 1
 
 
 def test_outbound_intercom_and_slack_disabled_by_default_make_zero_http_calls(live_env):
@@ -261,14 +405,6 @@ def test_outbound_intercom_and_slack_disabled_by_default_make_zero_http_calls(li
     assert sl_receipt.status == "disabled"
     assert sl_receipt.channel == "slack_escalation"
 
-    # Dispatch agent in live mode also performs zero outbound calls when flags are off.
-    with tenant_context(tenant.id):
-        result = dispatch_agent.run_dispatch_agent(
-            {"ticket": _make_ticket("tkt_101"), "brief": _make_brief()}
-        )
-    assert result == {"dispatched": False}
-    assert calls == []
-
     # Verify disabled audit events were persisted.
     with get_control_session() as conn:
         actions = [
@@ -280,6 +416,42 @@ def test_outbound_intercom_and_slack_disabled_by_default_make_zero_http_calls(li
         ]
     assert "outbound.intercom_blocked_disabled" in actions
     assert "outbound.slack_blocked_disabled" in actions
+
+
+def test_dispatch_agent_stays_analysis_only_even_when_live_flags_enabled(
+    live_env,
+    monkeypatch,
+):
+    tenant, _ = create_tenant("dispatch-only", "Dispatch Only")
+    save_tenant_secret(tenant.id, "intercom", "dG9rOmRpc3BhdGNoLWludGVyY29tLXRva2Vu")
+    save_tenant_secret(tenant.id, "slack", "slack-bot-test-token-7777777777-dispatch")
+    update_tenant_provider_settings(
+        tenant.id,
+        {
+            "outbound_intercom_enabled": True,
+            "outbound_slack_enabled": True,
+            "intercom_admin_id": "adm_disp",
+            "slack_channel": "#dispatch-alerts",
+        },
+    )
+
+    def forbidden_transport(request: httpx.Request) -> httpx.Response:
+        raise AssertionError(
+            "run_dispatch_agent must stay analysis-only and never send automatically"
+        )
+
+    monkeypatch.setattr(
+        outbound_mod,
+        "_http_transport",
+        httpx.MockTransport(forbidden_transport),
+    )
+
+    with tenant_context(tenant.id):
+        result = dispatch_agent.run_dispatch_agent(
+            {"ticket": _make_ticket("tkt_disp_1"), "brief": _make_brief()}
+        )
+    assert result == {"dispatched": False}
+    assert list_outbound_deliveries(tenant.id) == []
 
 
 def test_outbound_intercom_and_slack_delivery_when_enabled_stores_receipts_and_audit(
@@ -308,6 +480,7 @@ def test_outbound_intercom_and_slack_delivery_when_enabled_stores_receipts_and_a
     captured: list[tuple[str, dict, dict]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("accept-encoding") == "identity"
         body = json.loads(request.content.decode("utf-8"))
         captured.append((str(request.url), dict(request.headers), body))
         if str(request.url) == "https://api.intercom.io/conversations/tkt_live_1/reply":
@@ -394,7 +567,10 @@ def test_outbound_intercom_and_slack_delivery_when_enabled_stores_receipts_and_a
         assert secret not in caplog.text
 
 
-def test_outbound_failures_redact_secrets_and_never_crash(live_env, caplog):
+def test_outbound_failures_redact_secrets_and_enforce_gzip_bomb_and_deadline(
+    live_env,
+    caplog,
+):
     caplog.set_level(logging.DEBUG)
     tenant, _ = create_tenant("fail-out", "Fail Out")
 
@@ -414,77 +590,94 @@ def test_outbound_failures_redact_secrets_and_never_crash(live_env, caplog):
 
     def failing_handler(request: httpx.Request) -> httpx.Response:
         if "intercom" in str(request.url):
-            # Upstream deliberately echoes token to verify redaction.
             return httpx.Response(
                 401,
-                json={
-                    "errors": [
-                        {"message": f"Unauthorized token {intercom_secret}"}
-                    ]
-                },
+                json={"errors": [{"message": f"Unauthorized token {intercom_secret}"}]},
             )
-        # Slack returns HTTP 200 with ok=false and echoed token.
         return httpx.Response(
             200,
             json={"ok": False, "error": f"invalid_auth for {slack_secret}"},
         )
 
     transport = httpx.MockTransport(failing_handler)
-    ic = send_intercom_internal_note(
-        tenant.id,
-        "tkt_err_1",
-        "Note text",
-        transport=transport,
-    )
-    sl = send_slack_escalation(
-        tenant.id,
-        "tkt_err_1",
-        "Alert text",
-        transport=transport,
-    )
+    ic = send_intercom_internal_note(tenant.id, "tkt_err_1", "Note text", transport=transport)
+    sl = send_slack_escalation(tenant.id, "tkt_err_1", "Alert text", transport=transport)
 
     assert ic.status == "failed"
     assert ic.http_status == 401
     assert ic.external_id is None
-    assert ic.error_message is not None
-    assert "[REDACTED]" in ic.error_message
-    assert intercom_secret not in ic.error_message
+    assert "[REDACTED]" in (ic.error_message or "")
+    assert intercom_secret not in (ic.error_message or "")
 
     assert sl.status == "failed"
     assert sl.http_status == 200
     assert sl.external_id is None
-    assert sl.error_message is not None
-    assert "invalid_auth" in sl.error_message
-    assert slack_secret not in sl.error_message
+    assert "invalid_auth" in (sl.error_message or "")
+    assert slack_secret not in (sl.error_message or "")
 
-    # Redirects and oversized bodies also fail cleanly without crashing.
-    def redirect_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(302, headers={"Location": "http://169.254.169.254/"})
-
+    # Redirects are not followed.
     ic_redir = send_intercom_internal_note(
         tenant.id,
         "tkt_err_2",
         "Note",
-        transport=httpx.MockTransport(redirect_handler),
+        transport=httpx.MockTransport(
+            lambda r: httpx.Response(302, headers={"Location": "http://169.254.169.254/"})
+        ),
     )
     assert ic_redir.status == "failed"
     assert ic_redir.http_status == 302
 
-    def huge_handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=b"a" * 80_000)
+    # Gzip decompression bomb (~2 KiB compressed -> 2 MiB uncompressed) is capped at 64 KiB!
+    bomb_bytes = gzip.compress(b"0" * (2 * 1024 * 1024))
+    assert len(bomb_bytes) < 10_000
 
-    sl_huge = send_slack_escalation(
+    class RawGzipBombStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield bomb_bytes
+
+    def bomb_handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers.get("accept-encoding") == "identity"
+        return httpx.Response(
+            200,
+            headers={"Content-Encoding": "gzip"},
+            stream=RawGzipBombStream(),
+        )
+
+    sl_bomb = send_slack_escalation(
         tenant.id,
-        "tkt_err_3",
+        "tkt_err_bomb",
         "Alert",
-        transport=httpx.MockTransport(huge_handler),
+        transport=httpx.MockTransport(bomb_handler),
     )
-    assert sl_huge.status == "failed"
-    assert "maximum size limit" in (sl_huge.error_message or "")
+    assert sl_bomb.status == "failed"
+    assert "maximum size limit" in (sl_bomb.error_message or "")
+
+    # End-to-end wall-clock deadline aborts slow trickle streams.
+    class SlowTrickleStream(httpx.SyncByteStream):
+        def __iter__(self):
+            for _ in range(20):
+                time.sleep(0.04)
+                yield b" "
+
+    def trickle_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, stream=SlowTrickleStream())
+
+    started = time.monotonic()
+    ic_slow = send_intercom_internal_note(
+        tenant.id,
+        "tkt_err_slow",
+        "Note",
+        transport=httpx.MockTransport(trickle_handler),
+        timeout=0.12,
+    )
+    elapsed = time.monotonic() - started
+    assert ic_slow.status == "failed"
+    assert "timeout deadline" in (ic_slow.error_message or "")
+    assert elapsed < 0.6
 
     # Verify DB and audit log contain zero secret leaks.
     deliveries = list_outbound_deliveries(tenant.id)
-    assert len(deliveries) == 4
+    assert len(deliveries) == 5
     with get_control_session() as conn:
         audit_rows = conn.execute(
             "SELECT action, detail_json FROM audit_log WHERE tenant_id = ?",
@@ -494,7 +687,13 @@ def test_outbound_failures_redact_secrets_and_never_crash(live_env, caplog):
     assert "outbound.intercom_note_failed" in actions
     assert "outbound.slack_escalation_failed" in actions
 
-    blob = json.dumps(deliveries) + " " + " ".join(r["detail_json"] for r in audit_rows) + " " + caplog.text
+    blob = (
+        json.dumps(deliveries)
+        + " "
+        + " ".join(r["detail_json"] for r in audit_rows)
+        + " "
+        + caplog.text
+    )
     assert intercom_secret not in blob
     assert slack_secret not in blob
 
@@ -526,7 +725,7 @@ def test_outbound_missing_secret_records_failed_receipt_without_http_call(live_e
     assert all(d["status"] == "failed" for d in deliveries)
 
 
-def test_review_action_endpoints_note_and_escalate_respect_flags_and_return_receipts(
+def test_review_action_endpoints_receipts_replay_isolation_pending_and_demo_guard(
     live_env,
     monkeypatch,
 ):
@@ -534,8 +733,15 @@ def test_review_action_endpoints_note_and_escalate_respect_flags_and_return_rece
     tenant, _ = create_tenant("review-co", "Review Co")
     _, session = _create_user_session(tenant.id, "owner@review.test")
 
+    # Save a live ticket (DEMO_MODE=False in live_env).
     with tenant_context(tenant.id):
         ops.save_brief(_make_ticket("tkt_rev_1", "user@cust.test"), _make_brief())
+
+    # Save a demo-provenance ticket to verify live mode rejects demo tickets.
+    monkeypatch.setattr(settings, "DEMO_MODE", True)
+    with tenant_context(tenant.id):
+        ops.save_brief(_make_ticket("tkt_demo_only", "demo@cust.test"), _make_brief())
+    monkeypatch.setattr(settings, "DEMO_MODE", False)
 
     client = TestClient(app, base_url="https://review-co.example.com")
     client.cookies.set(settings.SESSION_COOKIE_NAME, session.raw_token)
@@ -591,8 +797,6 @@ def test_review_action_endpoints_note_and_escalate_respect_flags_and_return_rece
     cfg_on = client.get("/tickets/config")
     assert cfg_on.status_code == 200
     assert cfg_on.json()["live_delivery"] is True
-    assert cfg_on.json()["outbound_intercom_enabled"] is True
-    assert cfg_on.json()["outbound_slack_enabled"] is True
     assert cfg_on.json()["slack_channel"] == "#review-escalations"
 
     http_calls: list[str] = []
@@ -605,7 +809,21 @@ def test_review_action_endpoints_note_and_escalate_respect_flags_and_return_rece
 
     monkeypatch.setattr(outbound_mod, "_http_transport", httpx.MockTransport(ok_handler))
 
-    # Execute Intercom internal note and verify receipt + idempotent replay.
+    # (iv) Demo-provenance ticket is rejected in live mode with HTTP 409 and zero HTTP calls!
+    demo_rejected = client.post(
+        "/tickets/tkt_demo_only/note",
+        json={
+            "request_id": "req-demo-live-reject-1",
+            "content": "Should not dispatch demo ticket",
+            "destination": "intercom:conversation:tkt_demo_only",
+        },
+        headers=headers,
+    )
+    assert demo_rejected.status_code == 409
+    assert "Demo tickets" in demo_rejected.json()["detail"]
+    assert http_calls == []
+
+    # Execute Intercom internal note (Approval 1) and verify receipt.
     note_payload = {
         "request_id": "req-note-live-001",
         "content": "Investigated root cause in PaymentService.",
@@ -617,90 +835,114 @@ def test_review_action_endpoints_note_and_escalate_respect_flags_and_return_rece
     assert note_json["status"] == "sent"
     assert note_json["delivery"]["status"] == "sent"
     assert note_json["delivery"]["external_id"] == "ic_note_555"
-    assert note_json["action"]["action"] == "note"
+    assert note_json["delivery"]["request_id"] == "req-note-live-001"
+    note_delivery_id = note_json["delivery"]["id"]
 
-    # Replaying the exact request_id must NOT fire another HTTP call.
-    replay_resp = client.post("/tickets/tkt_rev_1/note", json=note_payload, headers=headers)
-    assert replay_resp.status_code == 200
-    assert len(http_calls) == 1
-
-    # Execute Slack escalation and verify receipt.
-    esc_payload = {
+    # Execute Slack escalation (Approval 1 for Slack) and verify receipt.
+    esc_payload_1 = {
         "request_id": "req-esc-live-001",
         "content": "High-severity checkout failure affecting 140 users.",
         "destination": "#review-escalations",
     }
-    esc_resp = client.post("/tickets/tkt_rev_1/escalate", json=esc_payload, headers=headers)
-    assert esc_resp.status_code == 200, esc_resp.text
-    esc_json = esc_resp.json()
-    assert esc_json["status"] == "sent"
-    assert esc_json["delivery"]["status"] == "sent"
-    assert esc_json["delivery"]["external_id"] == "1740830999.000200"
-    assert esc_json["delivery"]["destination"] == "#review-escalations"
+    esc_resp_1 = client.post("/tickets/tkt_rev_1/escalate", json=esc_payload_1, headers=headers)
+    assert esc_resp_1.status_code == 200, esc_resp_1.text
+    esc_json_1 = esc_resp_1.json()
+    assert esc_json_1["status"] == "sent"
+    assert esc_json_1["delivery"]["external_id"] == "1740830999.000200"
+    esc1_delivery_id = esc_json_1["delivery"]["id"]
     assert len(http_calls) == 2
 
-    # Failed upstream returns visible redacted failure receipt (HTTP 502), never leaking token.
+    # (ii) Second Slack approval on the SAME ticket fails upstream (HTTP 502).
     def fail_slack(request: httpx.Request) -> httpx.Response:
+        http_calls.append(str(request.url))
         return httpx.Response(500, json={"ok": False, "error": f"boom {sl_token}"})
 
     monkeypatch.setattr(outbound_mod, "_http_transport", httpx.MockTransport(fail_slack))
-    fail_resp = client.post(
-        "/tickets/tkt_rev_1/escalate",
-        json={
-            "request_id": "req-esc-live-fail-2",
-            "content": "Retry escalation",
-            "destination": "#review-escalations",
-        },
-        headers=headers,
-    )
+    esc_payload_2 = {
+        "request_id": "req-esc-live-fail-2",
+        "content": "Follow-up escalation",
+        "destination": "#review-escalations",
+    }
+    fail_resp = client.post("/tickets/tkt_rev_1/escalate", json=esc_payload_2, headers=headers)
     assert fail_resp.status_code == 502
     fail_json = fail_resp.json()
     assert fail_json["status"] == "failed"
     assert fail_json["delivery"]["status"] == "failed"
     assert fail_json["delivery"]["http_status"] == 500
     assert sl_token not in fail_resp.text
+    esc2_delivery_id = fail_json["delivery"]["id"]
+    assert len(http_calls) == 3
 
+    # Replaying Approval 2 (failed) returns the exact failed receipt WITHOUT resending!
+    replay_fail = client.post("/tickets/tkt_rev_1/escalate", json=esc_payload_2, headers=headers)
+    assert replay_fail.status_code == 502
+    assert replay_fail.json()["delivery"]["id"] == esc2_delivery_id
+    assert len(http_calls) == 3
 
-def test_dispatch_agent_live_mode_respects_tenant_flags(live_env, monkeypatch):
-    tenant, _ = create_tenant("dispatch-live", "Dispatch Live")
-    save_tenant_secret(tenant.id, "intercom", "dG9rOmRpc3BhdGNoLWludGVyY29tLXRva2Vu")
-    save_tenant_secret(tenant.id, "slack", "slack-bot-test-token-7777777777-dispatch")
+    # (i) Disable BOTH feature flags AND change slack_channel, then replay Approval 1
+    # for BOTH note and escalate -> MUST still return HTTP 200 with exact original receipts!
     update_tenant_provider_settings(
         tenant.id,
         {
-            "outbound_intercom_enabled": True,
-            "outbound_slack_enabled": True,
-            "intercom_admin_id": "adm_disp",
-            "slack_channel": "#dispatch-alerts",
+            "outbound_intercom_enabled": False,
+            "outbound_slack_enabled": False,
+            "slack_channel": "#brand-new-channel",
         },
     )
+    replay_note = client.post("/tickets/tkt_rev_1/note", json=note_payload, headers=headers)
+    assert replay_note.status_code == 200
+    assert replay_note.json()["delivery"]["id"] == note_delivery_id
+    assert replay_note.json()["delivery"]["external_id"] == "ic_note_555"
 
-    seen_urls: list[str] = []
+    replay_esc1 = client.post("/tickets/tkt_rev_1/escalate", json=esc_payload_1, headers=headers)
+    assert replay_esc1.status_code == 200
+    assert replay_esc1.json()["delivery"]["id"] == esc1_delivery_id
+    assert replay_esc1.json()["delivery"]["external_id"] == "1740830999.000200"
+    assert len(http_calls) == 3  # Zero new HTTP calls!
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen_urls.append(str(request.url))
-        if "intercom" in str(request.url):
-            return httpx.Response(200, json={"id": "ic_disp_1"})
-        return httpx.Response(200, json={"ok": True, "ts": "1740831111.000300"})
+    # Reusing Approval 1's request_id with modified content MUST be rejected with 409!
+    tampered = client.post(
+        "/tickets/tkt_rev_1/escalate",
+        json={**esc_payload_1, "content": "Modified body"},
+        headers=headers,
+    )
+    assert tampered.status_code == 409
 
-    monkeypatch.setattr(outbound_mod, "_http_transport", httpx.MockTransport(handler))
+    # (iii) A 'pending' reservation blocks concurrent duplicate sends with HTTP 409!
+    update_tenant_provider_settings(
+        tenant.id,
+        {"outbound_intercom_enabled": True},
+    )
+    pending_payload = {
+        "request_id": "req-pending-in-flight-1",
+        "content": "Concurrent delivery body",
+        "destination": "intercom:conversation:tkt_rev_1",
+    }
+    pending_hash = compute_delivery_payload_hash(
+        "tkt_rev_1",
+        "note",
+        pending_payload["destination"],
+        pending_payload["content"],
+    )
+    reserved, created = reserve_outbound_delivery(
+        tenant.id,
+        "tkt_rev_1",
+        "intercom_note",
+        pending_payload["destination"],
+        request_id=pending_payload["request_id"],
+        payload_hash=pending_hash,
+    )
+    assert created is True
+    assert reserved.status == "pending"
 
-    with tenant_context(tenant.id):
-        result = dispatch_agent.run_dispatch_agent(
-            {"ticket": _make_ticket("tkt_disp_1"), "brief": _make_brief()}
-        )
-    assert result == {"dispatched": True}
-    assert len(seen_urls) == 2
-
-    # Flipping DEMO_MODE=True disables live outbound dispatch even if flags are True.
-    monkeypatch.setattr(settings, "DEMO_MODE", True)
-    seen_urls.clear()
-    with tenant_context(tenant.id):
-        demo_result = dispatch_agent.run_dispatch_agent(
-            {"ticket": _make_ticket("tkt_disp_2"), "brief": _make_brief()}
-        )
-    assert demo_result == {"dispatched": False}
-    assert seen_urls == []
+    concurrent_resp = client.post(
+        "/tickets/tkt_rev_1/note",
+        json=pending_payload,
+        headers=headers,
+    )
+    assert concurrent_resp.status_code == 409
+    assert "already in progress" in concurrent_resp.json()["detail"]
+    assert len(http_calls) == 3  # Zero duplicate HTTP calls!
 
 
 def test_webhook_daily_and_monthly_quotas_isolate_tenants_and_ignore_bad_sig_and_dups(
@@ -716,7 +958,7 @@ def test_webhook_daily_and_monthly_quotas_isolate_tenants_and_ignore_bad_sig_and
     save_tenant_secret(tenant_b.id, "intercom_webhook", secret_b)
 
     # Tenant A gets a tight daily webhook limit of 2; Tenant B keeps default (250).
-    update_tenant_provider_settings(
+    update_tenant_quota_settings(
         tenant_a.id,
         {"daily_webhook_limit": 2, "monthly_ticket_limit": 10},
     )
@@ -810,7 +1052,7 @@ def test_webhook_daily_and_monthly_quotas_isolate_tenants_and_ignore_bad_sig_and
     assert rb.json()["status"] == "queued"
 
     # 8. Monthly ticket quota enforcement (raise daily limit above monthly limit).
-    update_tenant_provider_settings(
+    update_tenant_quota_settings(
         tenant_a.id,
         {"daily_webhook_limit": 50, "monthly_ticket_limit": 2},
     )
@@ -824,15 +1066,61 @@ def test_webhook_daily_and_monthly_quotas_isolate_tenants_and_ignore_bad_sig_and
     assert "Monthly ticket quota exceeded" in r3_monthly.json()["detail"]
 
 
+def test_webhook_rolls_back_quota_on_unexpected_enqueue_exception(live_env, monkeypatch):
+    app = live_env
+    tenant, _ = create_tenant("rollback-q", "Rollback Q")
+    secret = "whsec_rollback_quota_secret_123456"
+    save_tenant_secret(tenant.id, "intercom_webhook", secret)
+    update_tenant_quota_settings(
+        tenant.id,
+        {"daily_webhook_limit": 1, "monthly_ticket_limit": 1},
+    )
+
+    real_enqueue = webhook_api.enqueue_job
+
+    def broken_enqueue(*args, **kwargs):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(webhook_api, "enqueue_job", broken_enqueue)
+
+    client = TestClient(app, base_url="https://rollback-q.example.com", raise_server_exceptions=False)
+    body = _webhook_body("tkt_rollback_1")
+    failed = client.post(
+        "/webhook/intercom",
+        content=body,
+        headers={"X-Hub-Signature-256": _sign(body, secret)},
+    )
+    assert failed.status_code == 500
+
+    # Quota events MUST have been rolled back so count is still 0.
+    assert get_tenant_quota_usage(tenant.id) == {
+        "daily_webhooks": 0,
+        "monthly_tickets": 0,
+    }
+
+    # Retry after transient DB lock clears succeeds without being blocked or double-charged!
+    monkeypatch.setattr(webhook_api, "enqueue_job", real_enqueue)
+    retry = client.post(
+        "/webhook/intercom",
+        content=body,
+        headers={"X-Hub-Signature-256": _sign(body, secret)},
+    )
+    assert retry.status_code == 200
+    assert retry.json()["status"] == "queued"
+    assert get_tenant_quota_usage(tenant.id) == {
+        "daily_webhooks": 1,
+        "monthly_tickets": 1,
+    }
+
+
 def test_quota_rolling_window_ignores_expired_events(live_env):
     tenant, _ = create_tenant("rolling-co", "Rolling Co")
-    update_tenant_provider_settings(
+    update_tenant_quota_settings(
         tenant.id,
         {"daily_webhook_limit": 1, "monthly_ticket_limit": 2},
     )
 
     now = datetime.datetime(2026, 4, 10, 12, 0, 0, tzinfo=timezone.utc)
-    # Record one event 25 hours ago (outside 24h daily window, inside 30d monthly window).
     check_and_record_webhook_quota(
         tenant.id,
         "tkt_old_day",
@@ -841,17 +1129,14 @@ def test_quota_rolling_window_ignores_expired_events(live_env):
     usage = get_tenant_quota_usage(tenant.id, now=now)
     assert usage == {"daily_webhooks": 0, "monthly_tickets": 1}
 
-    # New event at `now` succeeds (daily 1/1, monthly 2/2).
     res = check_and_record_webhook_quota(tenant.id, "tkt_now_1", now=now)
     assert res.daily_webhooks == 1
     assert res.monthly_tickets == 2
 
-    # Another event at `now` fails daily limit.
     with pytest.raises(TenantQuotaExceededError) as exc_info:
         check_and_record_webhook_quota(tenant.id, "tkt_now_2", now=now)
     assert exc_info.value.metric == "webhook"
 
-    # 31 days later, both old events have expired out of the monthly window.
     future = now + timedelta(days=31)
     assert get_tenant_quota_usage(tenant.id, now=future) == {
         "daily_webhooks": 0,
@@ -860,9 +1145,7 @@ def test_quota_rolling_window_ignores_expired_events(live_env):
 
 
 @pytest.mark.asyncio
-async def test_sse_connection_quota_enforced_per_tenant_without_affecting_others(live_env):
-    from auth.sessions import validate_session_token
-
+async def test_sse_connection_quota_enforced_synchronously_and_per_tenant(live_env):
     app = live_env
     tenant_a, _ = create_tenant("sse-a", "SSE A")
     tenant_b, _ = create_tenant("sse-b", "SSE B")
@@ -878,18 +1161,22 @@ async def test_sse_connection_quota_enforced_per_tenant_without_affecting_others
     assert auth_session_a is not None
     assert auth_session_b is not None
 
-    update_tenant_provider_settings(tenant_a.id, {"max_sse_connections": 2})
-    update_tenant_provider_settings(tenant_b.id, {"max_sse_connections": 2})
+    # Set max_sse_connections=1 on Tenant A to prove synchronous reservation BEFORE iteration!
+    update_tenant_quota_settings(tenant_a.id, {"max_sse_connections": 1})
+    update_tenant_quota_settings(tenant_b.id, {"max_sse_connections": 1})
 
-    # Open 2 active SSE streams for Tenant A.
-    gen_a1 = stream_api.event_generator(tenant_id=tenant_a.id)
-    gen_a2 = stream_api.event_generator(tenant_id=tenant_a.id)
-    assert await gen_a1.__anext__() == ": connected\n\n"
-    assert await gen_a2.__anext__() == ": connected\n\n"
-    assert stream_api.active_sse_connection_count(tenant_a.id) == 2
-
+    resp_a1 = await stream_api.stream(session=auth_session_a)
     try:
-        # 3rd HTTP GET /stream for Tenant A MUST be rejected with HTTP 429 + Retry-After.
+        # Slot MUST already be reserved before iterating resp_a1!
+        assert stream_api.active_sse_connection_count(tenant_a.id) == 1
+
+        # Second call to stream() BEFORE iterating resp_a1 MUST fail with 429!
+        with pytest.raises(HTTPException) as exc_info:
+            await stream_api.stream(session=auth_session_a)
+        assert exc_info.value.status_code == 429
+        assert exc_info.value.headers["Retry-After"] == "30"
+
+        # HTTP GET /stream for Tenant A also fails with HTTP 429 + Retry-After.
         client_a = TestClient(app, base_url="https://sse-a.example.com")
         client_a.cookies.set(settings.SESSION_COOKIE_NAME, session_a.raw_token)
         rejected = client_a.get("/stream")
@@ -898,25 +1185,26 @@ async def test_sse_connection_quota_enforced_per_tenant_without_affecting_others
 
         # Tenant B is NOT blocked and streams SSE cleanly!
         resp_b = await stream_api.stream(session=auth_session_b)
+        assert stream_api.active_sse_connection_count(tenant_b.id) == 1
         assert resp_b.media_type == "text/event-stream"
         first_b = await asyncio.wait_for(resp_b.body_iterator.__anext__(), timeout=1)
         assert first_b == ": connected\n\n"
         await resp_b.body_iterator.aclose()
-
-        # Closing one of Tenant A's streams restores capacity immediately.
-        await gen_a1.aclose()
-        assert stream_api.active_sse_connection_count(tenant_a.id) == 1
-        resp_a_ok = await stream_api.stream(session=auth_session_a)
-        assert resp_a_ok.media_type == "text/event-stream"
-        first_a = await asyncio.wait_for(resp_a_ok.body_iterator.__anext__(), timeout=1)
-        assert first_a == ": connected\n\n"
-        await resp_a_ok.body_iterator.aclose()
+        assert stream_api.active_sse_connection_count(tenant_b.id) == 0
     finally:
-        await gen_a1.aclose()
-        await gen_a2.aclose()
+        # Closing an unstarted stream MUST release its synchronously reserved slot!
+        await resp_a1.body_iterator.aclose()
 
     assert stream_api.active_sse_connection_count(tenant_a.id) == 0
-    assert stream_api.active_sse_connection_count(tenant_b.id) == 0
+
+    # Now Tenant A can connect again cleanly.
+    resp_a2 = await stream_api.stream(session=auth_session_a)
+    try:
+        first_a = await asyncio.wait_for(resp_a2.body_iterator.__anext__(), timeout=1)
+        assert first_a == ": connected\n\n"
+    finally:
+        await resp_a2.body_iterator.aclose()
+    assert stream_api.active_sse_connection_count(tenant_a.id) == 0
 
 
 @pytest.mark.asyncio
@@ -930,11 +1218,16 @@ async def test_tenant_usage_endpoint_is_authenticated_and_strictly_tenant_scoped
     _, session_a = _create_user_session(tenant_a.id, "owner@usage-a.test")
     _, session_b = _create_user_session(tenant_b.id, "owner@usage-b.test")
 
-    update_tenant_provider_settings(
+    update_tenant_quota_settings(
         tenant_a.id,
         {
             "plan_tier": "pro",
             "daily_webhook_limit": 500,
+        },
+    )
+    update_tenant_provider_settings(
+        tenant_a.id,
+        {
             "outbound_intercom_enabled": True,
             "outbound_slack_enabled": False,
             "intercom_admin_id": "adm_a",

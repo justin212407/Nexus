@@ -40,13 +40,22 @@ _BOOL_SETTINGS_KEYS: frozenset[str] = frozenset(
         "outbound_slack_enabled",
     }
 )
-_POSITIVE_INT_SETTINGS_KEYS: frozenset[str] = frozenset(
+_POSITIVE_INT_QUOTA_KEYS: frozenset[str] = frozenset(
     {
         "daily_webhook_limit",
         "monthly_ticket_limit",
         "max_sse_connections",
     }
 )
+ALLOWED_QUOTA_SETTINGS_KEYS: frozenset[str] = frozenset(
+    {
+        "plan_tier",
+        "daily_webhook_limit",
+        "monthly_ticket_limit",
+        "max_sse_connections",
+    }
+)
+# Tenant self-service non-secret settings (operator quota entitlements are strictly excluded).
 ALLOWED_TENANT_SETTINGS_KEYS: frozenset[str] = frozenset(
     {
         "llm_provider",
@@ -59,10 +68,6 @@ ALLOWED_TENANT_SETTINGS_KEYS: frozenset[str] = frozenset(
         "outbound_slack_enabled",
         "intercom_admin_id",
         "slack_channel",
-        "plan_tier",
-        "daily_webhook_limit",
-        "monthly_ticket_limit",
-        "max_sse_connections",
     }
 )
 ALLOWED_SETTINGS_KEYS: frozenset[str] = ALLOWED_TENANT_SETTINGS_KEYS
@@ -651,19 +656,6 @@ def validate_provider_settings_patch(patch: dict[str, Any]) -> dict[str, Any]:
             validated[key] = raw_value
             continue
 
-        if key in _POSITIVE_INT_SETTINGS_KEYS:
-            if (
-                not isinstance(raw_value, int)
-                or isinstance(raw_value, bool)
-                or raw_value <= 0
-                or raw_value > _MAX_QUOTA_LIMIT
-            ):
-                raise InvalidTenantSettingsError(
-                    f"Tenant setting '{key}' must be a positive integer"
-                )
-            validated[key] = raw_value
-            continue
-
         if not isinstance(raw_value, str):
             raise InvalidTenantSettingsError(f"Tenant setting '{key}' must be a string")
 
@@ -707,13 +699,52 @@ def validate_provider_settings_patch(patch: dict[str, Any]) -> dict[str, Any]:
                     "slack_channel must be a valid Slack channel name or ID"
                 )
             validated[key] = cleaned
-        elif key == "plan_tier":
-            normalized_tier = cleaned.lower()
-            if normalized_tier not in SUPPORTED_PLAN_TIERS:
+
+    return validated
+
+
+def validate_quota_settings_patch(patch: dict[str, Any]) -> dict[str, Any]:
+    """Validate an operator-controlled patch of tenant plan tier and quota limits."""
+    if not isinstance(patch, dict):
+        raise InvalidTenantSettingsError("Quota settings payload must be an object")
+
+    validated: dict[str, Any] = {}
+    for raw_key, raw_value in patch.items():
+        if not isinstance(raw_key, str):
+            raise InvalidTenantSettingsError("Quota setting keys must be strings")
+        key = raw_key.strip()
+        if key not in ALLOWED_QUOTA_SETTINGS_KEYS:
+            raise InvalidTenantSettingsError(f"Unsupported quota setting: '{key}'")
+
+        if raw_value is None:
+            validated[key] = None
+            continue
+
+        if key in _POSITIVE_INT_QUOTA_KEYS:
+            if (
+                not isinstance(raw_value, int)
+                or isinstance(raw_value, bool)
+                or raw_value <= 0
+                or raw_value > _MAX_QUOTA_LIMIT
+            ):
+                raise InvalidTenantSettingsError(
+                    f"Quota setting '{key}' must be a positive integer"
+                )
+            validated[key] = raw_value
+            continue
+
+        if key == "plan_tier":
+            if not isinstance(raw_value, str):
+                raise InvalidTenantSettingsError("Quota setting 'plan_tier' must be a string")
+            cleaned = raw_value.strip().lower()
+            if not cleaned:
+                validated[key] = None
+                continue
+            if cleaned not in SUPPORTED_PLAN_TIERS:
                 raise InvalidTenantSettingsError(
                     "plan_tier must be one of: free, pilot, pro"
                 )
-            validated[key] = normalized_tier
+            validated[key] = cleaned
 
     return validated
 
@@ -734,15 +765,35 @@ def _parse_settings_json(raw_json: str | None) -> dict[str, Any]:
         if key in _BOOL_SETTINGS_KEYS:
             if isinstance(value, bool):
                 result[key] = value
-        elif key in _POSITIVE_INT_SETTINGS_KEYS:
+        elif isinstance(value, str) and value.strip():
+            result[key] = value
+    return result
+
+
+def _parse_quota_settings_json(raw_json: str | None) -> dict[str, Any]:
+    if not raw_json:
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    result: dict[str, Any] = {}
+    for key, value in parsed.items():
+        if key not in ALLOWED_QUOTA_SETTINGS_KEYS:
+            continue
+        if key in _POSITIVE_INT_QUOTA_KEYS:
             if (
                 isinstance(value, int)
                 and not isinstance(value, bool)
                 and 0 < value <= _MAX_QUOTA_LIMIT
             ):
                 result[key] = value
-        elif isinstance(value, str) and value.strip():
-            result[key] = value
+        elif key == "plan_tier" and isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in SUPPORTED_PLAN_TIERS:
+                result[key] = normalized
     return result
 
 
@@ -832,6 +883,88 @@ def update_tenant_provider_settings(
 
     with get_control_session(immediate=True) as owned_conn:
         return _update_settings_with_conn(
+            owned_conn,
+            validated_tenant_id,
+            validated_patch,
+        )
+
+
+def get_tenant_quota_settings(
+    tenant_id: str,
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, Any]:
+    """Read operator-controlled plan tier and quota limits from tenants.settings_json."""
+    validated_tenant_id = validate_tenant_id(tenant_id)
+    sql = "SELECT settings_json, status FROM tenants WHERE id = ?"
+
+    if conn is not None:
+        row = conn.execute(sql, (validated_tenant_id,)).fetchone()
+    else:
+        if not control_database_path().exists():
+            raise TenantNotFoundError(f"Unknown tenant: {validated_tenant_id}")
+        with get_control_session() as owned_conn:
+            row = owned_conn.execute(sql, (validated_tenant_id,)).fetchone()
+
+    if row is None or row["status"] == "deleted":
+        raise TenantNotFoundError(f"Unknown tenant: {validated_tenant_id}")
+
+    return _parse_quota_settings_json(row["settings_json"])
+
+
+def _update_quota_settings_with_conn(
+    conn: sqlite3.Connection,
+    tenant_id: str,
+    validated_patch: dict[str, Any],
+) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT settings_json, status FROM tenants WHERE id = ?",
+        (tenant_id,),
+    ).fetchone()
+    if row is None or row["status"] == "deleted":
+        raise TenantNotFoundError(f"Unknown tenant: {tenant_id}")
+
+    raw_existing = _parse_raw_settings_dict(row["settings_json"])
+    current = _parse_quota_settings_json(row["settings_json"])
+    for key, value in validated_patch.items():
+        if value is None:
+            current.pop(key, None)
+        else:
+            current[key] = value
+
+    # Preserve all non-quota keys (provider settings, feature flags, TXT token) on disk.
+    persisted = {
+        key: value
+        for key, value in raw_existing.items()
+        if key not in ALLOWED_QUOTA_SETTINGS_KEYS
+    }
+    persisted.update(current)
+
+    now = _utc_now()
+    conn.execute(
+        """UPDATE tenants
+           SET settings_json = ?, updated_at = ?
+           WHERE id = ?""",
+        (json.dumps(persisted, sort_keys=True), now, tenant_id),
+    )
+    return current
+
+
+def update_tenant_quota_settings(
+    tenant_id: str,
+    patch: dict[str, Any],
+    *,
+    conn: sqlite3.Connection | None = None,
+) -> dict[str, Any]:
+    """Operator/control-plane helper to update plan_tier and usage quota entitlements."""
+    validated_tenant_id = validate_tenant_id(tenant_id)
+    validated_patch = validate_quota_settings_patch(patch)
+
+    if conn is not None:
+        return _update_quota_settings_with_conn(conn, validated_tenant_id, validated_patch)
+
+    with get_control_session(immediate=True) as owned_conn:
+        return _update_quota_settings_with_conn(
             owned_conn,
             validated_tenant_id,
             validated_patch,

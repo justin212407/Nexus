@@ -14,7 +14,11 @@ from auth.sessions import AuthenticatedSession
 from config import settings
 from db.session import get_session
 from integrations.outbound import (
-    list_outbound_deliveries,
+    OutboundDeliveryReceipt,
+    compute_delivery_payload_hash,
+    finalize_outbound_delivery,
+    get_outbound_delivery_by_request,
+    reserve_outbound_delivery,
     send_intercom_internal_note,
     send_slack_escalation,
 )
@@ -76,16 +80,53 @@ def review_config(
     }
 
 
-def _find_latest_delivery_for_channel(
-    tenant_id: str,
+def _handle_existing_delivery_replay(
+    *,
+    existing: OutboundDeliveryReceipt,
     ticket_id: str,
-    channel: str,
-) -> dict | None:
-    deliveries = list_outbound_deliveries(tenant_id, ticket_id=ticket_id, limit=20)
-    for item in deliveries:
-        if item.get("channel") == channel:
-            return item
-    return None
+    delivery_channel: str,
+    destination: str,
+    payload_hash: str,
+    previous_action: dict | None,
+):
+    if (
+        existing.ticket_id != ticket_id
+        or existing.channel != delivery_channel
+        or existing.destination != destination
+        or existing.payload_hash != payload_hash
+    ):
+        raise HTTPException(
+            409,
+            "This approval was already used for a different action.",
+        )
+
+    if existing.status == "pending":
+        raise HTTPException(
+            409,
+            "Outbound delivery for this approval is already in progress.",
+        )
+
+    if existing.status == "sent":
+        return {
+            "status": "sent",
+            "action": previous_action,
+            "delivery": existing.to_dict(),
+        }
+
+    if existing.status == "failed":
+        return JSONResponse(
+            status_code=502,
+            content={
+                "status": "failed",
+                "action": None,
+                "delivery": existing.to_dict(),
+            },
+        )
+
+    raise HTTPException(
+        409,
+        existing.error_message or "Outbound delivery is disabled for this tenant.",
+    )
 
 
 def _execute_live_outbound_action(
@@ -100,6 +141,59 @@ def _execute_live_outbound_action(
     if not tenant_id:
         raise HTTPException(404, "Tenant not found.")
 
+    delivery_channel = "intercom_note" if action == "note" else "slack_escalation"
+    cleaned_dest = payload.destination.strip()
+    payload_hash = compute_delivery_payload_hash(
+        ticket_id,
+        action,
+        cleaned_dest,
+        payload.content,
+    )
+
+    # 1. Replay check FIRST (before flag & destination checks) so replaying an
+    # already-executed request_id returns its exact stored receipt even if the
+    # tenant later disabled the flag or changed slack_channel.
+    existing_delivery = get_outbound_delivery_by_request(tenant_id, payload.request_id)
+    previous_action: dict | None = None
+    with get_session() as db:
+        prev_row = db.execute(
+            "SELECT * FROM review_actions WHERE request_id = ?",
+            (payload.request_id,),
+        ).fetchone()
+        if prev_row is not None:
+            previous_action = dict(prev_row)
+
+    if existing_delivery is not None:
+        return _handle_existing_delivery_replay(
+            existing=existing_delivery,
+            ticket_id=ticket_id,
+            delivery_channel=delivery_channel,
+            destination=cleaned_dest,
+            payload_hash=payload_hash,
+            previous_action=previous_action,
+        )
+
+    if previous_action is not None:
+        if any(
+            previous_action[key] != value
+            for key, value in {
+                "ticket_id": ticket_id,
+                "action": action,
+                "content": payload.content,
+                "destination": cleaned_dest,
+            }.items()
+        ):
+            raise HTTPException(
+                409,
+                "This approval was already used for a different action.",
+            )
+        return {
+            "status": "sent",
+            "action": previous_action,
+            "delivery": None,
+        }
+
+    # 2. Tenant feature flag check.
     try:
         provider_settings = get_tenant_provider_settings(tenant_id)
     except TenantError as exc:
@@ -121,9 +215,12 @@ def _execute_live_outbound_action(
     if not payload.content.strip():
         raise HTTPException(422, "A message is required.")
 
+    # 3. Validate ticket existence, provenance (reject demo tickets in live mode),
+    # destination, and resolved state.
     with get_session() as db:
         row = db.execute(
-            """SELECT i.customer_email, r.ticket_id AS review_ticket_id,
+            """SELECT i.customer_email, i.created_at AS incident_created_at,
+                      r.ticket_id AS review_ticket_id,
                       r.environment, r.resolved_at
                FROM incidents i LEFT JOIN ticket_reviews r ON i.ticket_id = r.ticket_id
                WHERE i.ticket_id = ?""",
@@ -131,19 +228,23 @@ def _execute_live_outbound_action(
         ).fetchone()
         if row is None:
             raise HTTPException(404, "Ticket not found.")
+        if row["environment"] == "demo":
+            raise HTTPException(
+                409,
+                "Demo tickets cannot be dispatched to live providers.",
+            )
 
         if action == "escalate":
             expected_channel = (
                 str(provider_settings.get("slack_channel") or "").strip()
                 or settings.SLACK_ESCALATION_CHANNEL
             )
-            if payload.destination != expected_channel:
+            if cleaned_dest != expected_channel:
                 raise HTTPException(
                     409,
                     "The destination changed. Review the action again.",
                 )
             destination = expected_channel
-            delivery_channel = "slack_escalation"
         else:
             accepted_destinations = {
                 f"intercom:conversation:{ticket_id}",
@@ -152,68 +253,84 @@ def _execute_live_outbound_action(
             }
             if row["customer_email"]:
                 accepted_destinations.add(row["customer_email"])
-            cleaned_dest = payload.destination.strip()
             if cleaned_dest not in accepted_destinations:
                 raise HTTPException(
                     409,
                     "The destination changed. Review the action again.",
                 )
             destination = cleaned_dest
-            delivery_channel = "intercom_note"
-
-        previous = db.execute(
-            "SELECT * FROM review_actions WHERE request_id = ?",
-            (payload.request_id,),
-        ).fetchone()
-        if previous:
-            if any(
-                previous[key] != value
-                for key, value in {
-                    "ticket_id": ticket_id,
-                    "action": action,
-                    "content": payload.content,
-                    "destination": destination,
-                }.items()
-            ):
-                raise HTTPException(
-                    409,
-                    "This approval was already used for a different action.",
-                )
-            latest_delivery = _find_latest_delivery_for_channel(
-                tenant_id,
-                ticket_id,
-                delivery_channel,
-            )
-            return {
-                "status": (
-                    latest_delivery["status"] if latest_delivery is not None else "sent"
-                ),
-                "action": dict(previous),
-                "delivery": latest_delivery,
-            }
 
         if row["resolved_at"]:
             raise HTTPException(409, "This ticket is already resolved in NEXUS.")
         has_review_row = row["review_ticket_id"] is not None
+        incident_created_at = row["incident_created_at"]
 
     actor_id = session.user_id if isinstance(session, AuthenticatedSession) else None
     client_ip = get_client_ip(request)
 
-    if action == "note":
-        receipt = send_intercom_internal_note(
-            tenant_id,
-            ticket_id,
-            payload.content,
-            actor_id=actor_id,
-            ip_address=client_ip,
+    # 4. Reserve atomically in control DB BEFORE calling the external provider.
+    reserved, created = reserve_outbound_delivery(
+        tenant_id,
+        ticket_id,
+        delivery_channel,
+        destination,
+        request_id=payload.request_id,
+        payload_hash=payload_hash,
+        actor_id=actor_id,
+    )
+    if not created:
+        with get_session() as db:
+            prev_row = db.execute(
+                "SELECT * FROM review_actions WHERE request_id = ?",
+                (payload.request_id,),
+            ).fetchone()
+            previous_action = dict(prev_row) if prev_row is not None else None
+        return _handle_existing_delivery_replay(
+            existing=reserved,
+            ticket_id=ticket_id,
+            delivery_channel=delivery_channel,
             destination=destination,
+            payload_hash=payload_hash,
+            previous_action=previous_action,
         )
-    else:
-        receipt = send_slack_escalation(
-            tenant_id,
-            ticket_id,
-            payload.content,
-            channel=destination,
+
+    # 5. Execute the outbound call and finalize the exact reserved receipt.
+    try:
+        if action == "note":
+            receipt = send_intercom_internal_note(
+                tenant_id,
+                ticket_id,
+                payload.content,
+                actor_id=actor_id,
+                ip_address=client_ip,
+                destination=destination,
+                delivery_id=reserved.id,
+            )
+        else:
+            receipt = send_slack_escalation(
+                tenant_id,
+                ticket_id,
+                payload.content,
+                channel=destination,
+                actor_id=actor_id,
+                ip_address=client_ip,
+                delivery_id=reserved.id,
+            )
+    except Exception as exc:
+        audit_action = (
+            "outbound.intercom_note_failed"
+            if action == "note"
+            else "outbound.slack_escalation_failed"
+        )
+        receipt = finalize_outbound_delivery(
+            reserved.id,
+            tenant_id=tenant_id,
+            ticket_id=ticket_id,
+            channel=delivery_channel,
+            destination=destination,
+            status="failed",
+            audit_action=audit_action,
+            error_message=f"Unexpected outbound error ({type(exc).__name__})",
             actor_id=actor_id,
             ip_address=client_ip,
         )
@@ -228,21 +345,27 @@ def _execute_live_outbound_action(
             },
         )
 
-    recorded = None
-    if has_review_row:
-        with get_session() as db:
-            db.execute("BEGIN IMMEDIATE")
+    # 6. Persist review_actions (creating a live ticket_reviews row if absent for legacy incidents).
+    with get_session() as db:
+        db.execute("BEGIN IMMEDIATE")
+        if not has_review_row:
             db.execute(
-                """INSERT OR IGNORE INTO review_actions
-                   (request_id, ticket_id, action, content, destination)
-                   VALUES (?, ?, ?, ?, ?)""",
-                (payload.request_id, ticket_id, action, payload.content, destination),
+                """INSERT OR IGNORE INTO ticket_reviews
+                   (ticket_id, environment, message_body, received_at)
+                   VALUES (?, 'live', '', COALESCE(?, strftime('%Y-%m-%dT%H:%M:%fZ','now')))""",
+                (ticket_id, incident_created_at),
             )
-            saved_row = db.execute(
-                "SELECT * FROM review_actions WHERE request_id = ?",
-                (payload.request_id,),
-            ).fetchone()
-            recorded = dict(saved_row) if saved_row is not None else None
+        db.execute(
+            """INSERT OR IGNORE INTO review_actions
+               (request_id, ticket_id, action, content, destination)
+               VALUES (?, ?, ?, ?, ?)""",
+            (payload.request_id, ticket_id, action, payload.content, destination),
+        )
+        saved_row = db.execute(
+            "SELECT * FROM review_actions WHERE request_id = ?",
+            (payload.request_id,),
+        ).fetchone()
+        recorded = dict(saved_row) if saved_row is not None else None
 
     return {
         "status": receipt.status,

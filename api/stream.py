@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import weakref
 from typing import AsyncGenerator
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -32,6 +33,52 @@ def _resolve_tenant_id(tenant_id: str | None = None) -> str | None:
     if current is not None and current.tenant_id:
         return current.tenant_id
     return None
+
+
+def _release_queue(tenant_id: str, queue: asyncio.Queue) -> None:
+    """Idempotently remove a subscriber queue from its tenant bucket."""
+    tenant_bucket = subscribers_by_tenant.get(tenant_id)
+    if tenant_bucket is not None:
+        tenant_bucket.discard(queue)
+        if not tenant_bucket:
+            subscribers_by_tenant.pop(tenant_id, None)
+
+
+class _TrackedSSEStream:
+    """Async iterator wrapper that guarantees slot release even if closed before iteration."""
+
+    def __init__(
+        self,
+        tenant_id: str,
+        queue: asyncio.Queue,
+        generator: AsyncGenerator[str, None],
+    ) -> None:
+        self._tenant_id = tenant_id
+        self._queue = queue
+        self._generator = generator
+        self._closed = False
+
+    def __aiter__(self) -> _TrackedSSEStream:
+        return self
+
+    async def __anext__(self) -> str:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            return await self._generator.__anext__()
+        except BaseException:
+            self._release()
+            raise
+
+    async def aclose(self) -> None:
+        self._closed = True
+        try:
+            await self._generator.aclose()
+        finally:
+            self._release()
+
+    def _release(self) -> None:
+        _release_queue(self._tenant_id, self._queue)
 
 
 async def broadcast(event: dict, *, tenant_id: str | None = None) -> int:
@@ -72,29 +119,29 @@ async def broadcast(event: dict, *, tenant_id: str | None = None) -> int:
 
 async def event_generator(
     tenant_id: str | None = None,
+    *,
+    queue: asyncio.Queue | None = None,
+    pre_registered: bool = False,
 ) -> AsyncGenerator[str, None]:
     """Yield SSE frames exclusively for a single tenant's event queue."""
     resolved_tenant_id = _resolve_tenant_id(tenant_id)
     if not resolved_tenant_id:
         raise ValueError("Tenant context is required for SSE stream")
 
-    queue: asyncio.Queue = asyncio.Queue(maxsize=128)
-    bucket = subscribers_by_tenant.setdefault(resolved_tenant_id, set())
-    bucket.add(queue)
+    active_queue = queue if queue is not None else asyncio.Queue(maxsize=128)
+    if not pre_registered:
+        bucket = subscribers_by_tenant.setdefault(resolved_tenant_id, set())
+        bucket.add(active_queue)
     try:
         yield ": connected\n\n"
         while True:
             try:
-                event = await asyncio.wait_for(queue.get(), timeout=15)
+                event = await asyncio.wait_for(active_queue.get(), timeout=15)
                 yield f"data: {json.dumps(event)}\n\n"
             except asyncio.TimeoutError:
                 yield ": heartbeat\n\n"
     finally:
-        tenant_bucket = subscribers_by_tenant.get(resolved_tenant_id)
-        if tenant_bucket is not None:
-            tenant_bucket.discard(queue)
-            if not tenant_bucket:
-                subscribers_by_tenant.pop(resolved_tenant_id, None)
+        _release_queue(resolved_tenant_id, active_queue)
 
 
 def active_sse_connection_count(tenant_id: str) -> int:
@@ -127,7 +174,12 @@ async def stream(
     except TenantError:
         max_connections = DEFAULT_MAX_SSE_CONNECTIONS
 
-    if active_sse_connection_count(resolved_tenant_id) >= max_connections:
+    # Reserve SSE capacity synchronously BEFORE returning StreamingResponse so
+    # concurrent connections cannot race past max_sse_connections.
+    bucket = subscribers_by_tenant.setdefault(resolved_tenant_id, set())
+    if len(bucket) >= max_connections:
+        if not bucket:
+            subscribers_by_tenant.pop(resolved_tenant_id, None)
         raise HTTPException(
             status_code=429,
             detail=(
@@ -137,11 +189,22 @@ async def stream(
             headers={"Retry-After": "30"},
         )
 
-    return StreamingResponse(
-        event_generator(tenant_id=resolved_tenant_id),
+    queue: asyncio.Queue = asyncio.Queue(maxsize=128)
+    bucket.add(queue)
+    inner_gen = event_generator(
+        tenant_id=resolved_tenant_id,
+        queue=queue,
+        pre_registered=True,
+    )
+    tracked_stream = _TrackedSSEStream(resolved_tenant_id, queue, inner_gen)
+    response = StreamingResponse(
+        tracked_stream,
         media_type="text/event-stream",
         headers={
             "Cache-Control": "no-cache",
             "X-Accel-Buffering": "no",
         },
     )
+    # Guarantee slot release even if the response is dropped/GC'd without iterating.
+    weakref.finalize(response, _release_queue, resolved_tenant_id, queue)
+    return response

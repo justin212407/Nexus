@@ -11,7 +11,11 @@ from typing import Any
 
 from db.control import control_database_path, get_control_session
 from tenants.errors import TenantError, TenantNotFoundError
-from tenants.secrets import SUPPORTED_PLAN_TIERS, get_tenant_provider_settings
+from tenants.secrets import (
+    SUPPORTED_PLAN_TIERS,
+    get_tenant_quota_settings,
+    update_tenant_quota_settings,
+)
 from tenants.slugs import validate_tenant_id
 
 DEFAULT_PLAN_TIER = "free"
@@ -144,22 +148,22 @@ def get_tenant_quota_limits(
 ) -> TenantQuotaLimits:
     """Resolve effective plan tier and quota limits for a tenant."""
     validated_tenant_id = validate_tenant_id(tenant_id)
-    provider_settings = get_tenant_provider_settings(validated_tenant_id, conn=conn)
+    quota_settings = get_tenant_quota_settings(validated_tenant_id, conn=conn)
 
-    raw_tier = str(provider_settings.get("plan_tier") or DEFAULT_PLAN_TIER).strip().lower()
+    raw_tier = str(quota_settings.get("plan_tier") or DEFAULT_PLAN_TIER).strip().lower()
     plan_tier = raw_tier if raw_tier in SUPPORTED_PLAN_TIERS else DEFAULT_PLAN_TIER
     tier_defaults = PLAN_QUOTA_DEFAULTS[plan_tier]
 
     daily_webhook_limit = _positive_int_or_default(
-        provider_settings.get("daily_webhook_limit"),
+        quota_settings.get("daily_webhook_limit"),
         tier_defaults["daily_webhook_limit"],
     )
     monthly_ticket_limit = _positive_int_or_default(
-        provider_settings.get("monthly_ticket_limit"),
+        quota_settings.get("monthly_ticket_limit"),
         tier_defaults["monthly_ticket_limit"],
     )
     max_sse_connections = _positive_int_or_default(
-        provider_settings.get("max_sse_connections"),
+        quota_settings.get("max_sse_connections"),
         tier_defaults["max_sse_connections"],
     )
 
@@ -330,6 +334,8 @@ __all__ = [
     "TenantQuotaLimits",
     "check_and_record_webhook_quota",
     "get_tenant_quota_limits",
+    "get_tenant_quota_settings",
     "get_tenant_quota_usage",
     "rollback_quota_events",
+    "update_tenant_quota_settings",
 ]

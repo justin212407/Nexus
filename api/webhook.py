@@ -504,6 +504,9 @@ async def intercom_webhook(request: Request):
             status_code=404,
             detail="Tenant not found",
         )
+    except Exception:
+        rollback_quota_events(quota_result.event_ids)
+        raise
 
     if not created:
         rollback_quota_events(quota_result.event_ids)

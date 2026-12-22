@@ -3,7 +3,7 @@
 ## Status
 
 Accepted for the controls implemented in issue #35.
-Authentication, tenant isolation, and secret scoping remain deferred to issues #34, #39, and #40.
+Follow-up authentication, tenant isolation, host gating, and secret scoping controls were subsequently completed in issues #34, #39, #40, and #41.
 
 ## Date
 
@@ -33,17 +33,17 @@ Do not expose the app publicly until authentication, tenant isolation, and per-t
 
 ## Threat model
 
-| Threat | Current control | Remaining work |
+| Threat | Control implemented | Remaining / ongoing work |
 |---|---|---|
-| Host header attack | Host allowlist | Dynamic custom domain validation in #39 |
-| Cross-site API access | No wildcard CORS and same-origin deployment | Cookie and CSRF work in #40 |
-| Forged webhook | HMAC plus local-only bypass gate | Per-tenant secret in #41 |
-| Data leak between tenants | Not implemented | #34 and #39 |
-| Unauthorized dashboard access | Not implemented | #40 |
-| Secret exposure in logs | Redaction and no body logging | Secret store in #41 |
-| Oversized request | Body limit | Edge limit in #36 |
-| Brute force | In-memory rate limit | Login lockout in #40 |
-| Dependency vulnerability | CI scans and remediated lockfiles | Ongoing CI monitoring |
+| Host header attack | Host allowlist and dynamic custom domain validation (#35, #39, #43) | Live TLS verification on Oracle (#36) |
+| Cross-site API access | No wildcard CORS, same-origin deployment, host-only cookies, CSRF checks (#35, #40) | Ongoing regression coverage |
+| Forged webhook | HMAC plus local-only bypass gate and per-tenant secrets (#35, #41, #42) | Live Intercom webhook test (#45) |
+| Data leak between tenants | Per-tenant SQLite DBs, host routing, tenant-scoped SSE (#34, #39) | Ongoing isolation tests |
+| Unauthorized dashboard access | Argon2id auth, opaque sessions, CSRF, email verification (#39, #40) | Post-launch TOTP/OIDC (#44) |
+| Secret exposure in logs | Redaction, no body logging, AES-256-GCM secret store (#35, #41) | Owner rotation of local `.env` keys (#35) |
+| Oversized request | App body limit and Caddy edge limit (#35, #36) | Live edge check (#36) |
+| Brute force | Rate limits, login lockout, daily signup cap, Turnstile (#35, #40) | Live monitoring (#45) |
+| Dependency vulnerability | CI scans and remediated lockfiles (#35) | Ongoing CI monitoring |
 
 ## Audit results on 2026-12-22
 

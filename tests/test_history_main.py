@@ -51,7 +51,7 @@ def test_health_reports_ok_and_mode(client, monkeypatch):
 
 
 def test_app_wires_day_3_routes():
-    routes = {route.path for route in app.routes}
+    routes = set(app.openapi()["paths"].keys())
 
     assert "/webhook/intercom" in routes
     assert "/stream" in routes

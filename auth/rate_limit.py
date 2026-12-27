@@ -12,7 +12,7 @@ from fastapi import HTTPException, Request
 
 from auth.sessions import format_utc, utc_now
 from config import settings
-from db.control import control_database_path, get_control_session
+from db.control import control_db_exists, get_control_session
 
 
 def get_client_ip(request: Request) -> str:
@@ -201,7 +201,7 @@ def count_recent_tenant_signups(*, conn: sqlite3.Connection | None = None) -> in
         row = conn.execute(sql, (cutoff,)).fetchone()
         return int(row["total"]) if row is not None else 0
 
-    if not control_database_path().exists():
+    if not control_db_exists():
         return 0
     with get_control_session() as owned_conn:
         row = owned_conn.execute(sql, (cutoff,)).fetchone()

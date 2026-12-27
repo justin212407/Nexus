@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from auth.sessions import format_utc, hash_token, parse_utc, utc_now
 from config import settings
-from db.control import control_database_path, get_control_session
+from db.control import control_db_exists, get_control_session
 from tenants.secrets import (
     CIPHERTEXT_PREFIX,
     SecretDecryptionError,
@@ -368,7 +368,7 @@ def is_totp_enabled(
     if conn is not None:
         row = conn.execute(sql, (user_id, tenant_id)).fetchone()
     else:
-        if not control_database_path().exists():
+        if not control_db_exists():
             return False
         with get_control_session() as owned_conn:
             row = owned_conn.execute(sql, (user_id, tenant_id)).fetchone()
@@ -406,7 +406,7 @@ def get_totp_status(
 
     if conn is not None:
         return _read(conn)
-    if not control_database_path().exists():
+    if not control_db_exists():
         return TotpStatus(enabled=False, confirmed_at=None, recovery_codes_remaining=0)
     with get_control_session() as owned_conn:
         return _read(owned_conn)

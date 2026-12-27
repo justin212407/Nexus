@@ -6,12 +6,12 @@ import asyncio
 import datetime
 import logging
 import os
-import sqlite3
 import uuid
 from typing import Any, Awaitable, Callable
 
 from api.stream import broadcast
 from config import settings
+from db.control import DATABASE_OPERATIONAL_ERRORS
 from jobs.queue import (
     JobRecord,
     claim_next_job,
@@ -112,7 +112,7 @@ class JobWorker:
         recovered = 0
         try:
             recovered = recover_expired_leases()
-        except sqlite3.OperationalError as exc:
+        except DATABASE_OPERATIONAL_ERRORS as exc:
             logger.warning(
                 "job_worker_startup_recovery_skipped worker_id=%s error=%s",
                 self.worker_id,
@@ -217,7 +217,7 @@ class JobWorker:
 
             try:
                 recover_expired_leases()
-            except sqlite3.OperationalError:
+            except DATABASE_OPERATIONAL_ERRORS:
                 pass
             except Exception as exc:
                 logger.warning(
@@ -346,7 +346,7 @@ class JobWorker:
                     now=now,
                 )
                 return
-            except sqlite3.OperationalError as exc:
+            except DATABASE_OPERATIONAL_ERRORS as exc:
                 if attempt < max_bookkeeping_attempts - 1:
                     await asyncio.sleep(0.05 * (attempt + 1))
                     continue

@@ -21,7 +21,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from config import settings
-from db.control import control_database_path, get_control_session
+from db.control import control_db_exists, get_control_session
 from security.logging import redact_text
 from tenants.errors import TenantError, TenantNotFoundError
 from tenants.slugs import validate_tenant_id
@@ -453,7 +453,7 @@ def get_tenant_secret(
     if conn is not None:
         row = conn.execute(sql, (validated_tenant_id, validated_provider)).fetchone()
     else:
-        if not control_database_path().exists():
+        if not control_db_exists():
             return None
         with get_control_session() as owned_conn:
             row = owned_conn.execute(
@@ -486,7 +486,7 @@ def list_tenant_secrets(
     if conn is not None:
         rows = conn.execute(sql, (validated_tenant_id,)).fetchall()
     else:
-        if not control_database_path().exists():
+        if not control_db_exists():
             return []
         with get_control_session() as owned_conn:
             rows = owned_conn.execute(sql, (validated_tenant_id,)).fetchall()
@@ -519,7 +519,7 @@ def delete_tenant_secret(
         cursor = conn.execute(sql, (validated_tenant_id, validated_provider))
         return cursor.rowcount > 0
 
-    if not control_database_path().exists():
+    if not control_db_exists():
         return False
     with get_control_session(immediate=True) as owned_conn:
         cursor = owned_conn.execute(sql, (validated_tenant_id, validated_provider))
@@ -819,7 +819,7 @@ def get_tenant_provider_settings(
     if conn is not None:
         row = conn.execute(sql, (validated_tenant_id,)).fetchone()
     else:
-        if not control_database_path().exists():
+        if not control_db_exists():
             raise TenantNotFoundError(f"Unknown tenant: {validated_tenant_id}")
         with get_control_session() as owned_conn:
             row = owned_conn.execute(sql, (validated_tenant_id,)).fetchone()
@@ -901,7 +901,7 @@ def get_tenant_quota_settings(
     if conn is not None:
         row = conn.execute(sql, (validated_tenant_id,)).fetchone()
     else:
-        if not control_database_path().exists():
+        if not control_db_exists():
             raise TenantNotFoundError(f"Unknown tenant: {validated_tenant_id}")
         with get_control_session() as owned_conn:
             row = owned_conn.execute(sql, (validated_tenant_id,)).fetchone()

@@ -7,7 +7,16 @@ from typing import Any
 
 from auth.audit import record_audit_event
 from auth.sessions import format_utc, utc_now
-from db.control import get_control_session
+from db.control import (
+    get_control_session,
+    is_postgres_tenant_db,
+    postgres_tenant_database_url,
+)
+from db.postgres import (
+    open_postgres_connection,
+    postgres_tenant_schema,
+    quote_pg_identifier,
+)
 from tenants.errors import TenantNotFoundError
 from tenants.service import (
     TenantRecord,
@@ -123,46 +132,91 @@ def export_tenant_data(
     incidents: list[dict[str, Any]] = []
     ticket_reviews: list[dict[str, Any]] = []
     review_actions: list[dict[str, Any]] = []
-    db_path = tenant_db_path(tenant.id)
-    database_present = db_path.exists()
 
-    if database_present:
-        conn = sqlite3.connect(
-            f"{db_path.resolve().as_uri()}?mode=ro",
-            uri=True,
-            timeout=5,
-        )
-        conn.row_factory = sqlite3.Row
+    if is_postgres_tenant_db():
+        schema = postgres_tenant_schema(tenant.id)
+        quoted_schema = quote_pg_identifier(schema)
+        pg_conn = open_postgres_connection(postgres_tenant_database_url())
         try:
-            tables = {
-                row[0]
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type = 'table'"
-                ).fetchall()
-            }
-            if "incidents" in tables:
-                incidents = [
-                    dict(row)
-                    for row in conn.execute(
-                        "SELECT * FROM incidents ORDER BY id ASC"
+            schema_row = pg_conn.execute(
+                "SELECT 1 FROM information_schema.schemata WHERE schema_name = ?",
+                (schema,),
+            ).fetchone()
+            database_present = schema_row is not None
+            if database_present:
+                pg_conn.execute_raw(f"SET LOCAL search_path TO {quoted_schema}")
+                tables = {
+                    row[0]
+                    for row in pg_conn.execute_raw(
+                        "SELECT table_name FROM information_schema.tables "
+                        "WHERE table_schema = current_schema()"
                     ).fetchall()
-                ]
-            if "ticket_reviews" in tables:
-                ticket_reviews = [
-                    dict(row)
-                    for row in conn.execute(
-                        "SELECT * FROM ticket_reviews ORDER BY received_at ASC, ticket_id ASC"
-                    ).fetchall()
-                ]
-            if "review_actions" in tables:
-                review_actions = [
-                    dict(row)
-                    for row in conn.execute(
-                        "SELECT * FROM review_actions ORDER BY created_at ASC, request_id ASC"
-                    ).fetchall()
-                ]
+                }
+                if "incidents" in tables:
+                    incidents = [
+                        dict(row)
+                        for row in pg_conn.execute(
+                            "SELECT * FROM incidents ORDER BY id ASC"
+                        ).fetchall()
+                    ]
+                if "ticket_reviews" in tables:
+                    ticket_reviews = [
+                        dict(row)
+                        for row in pg_conn.execute(
+                            "SELECT * FROM ticket_reviews ORDER BY received_at ASC, ticket_id ASC"
+                        ).fetchall()
+                    ]
+                if "review_actions" in tables:
+                    review_actions = [
+                        dict(row)
+                        for row in pg_conn.execute(
+                            "SELECT * FROM review_actions ORDER BY created_at ASC, request_id ASC"
+                        ).fetchall()
+                    ]
+            pg_conn.rollback()
         finally:
-            conn.close()
+            pg_conn.close()
+    else:
+        db_path = tenant_db_path(tenant.id)
+        database_present = db_path.exists()
+
+        if database_present:
+            conn = sqlite3.connect(
+                f"{db_path.resolve().as_uri()}?mode=ro",
+                uri=True,
+                timeout=5,
+            )
+            conn.row_factory = sqlite3.Row
+            try:
+                tables = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type = 'table'"
+                    ).fetchall()
+                }
+                if "incidents" in tables:
+                    incidents = [
+                        dict(row)
+                        for row in conn.execute(
+                            "SELECT * FROM incidents ORDER BY id ASC"
+                        ).fetchall()
+                    ]
+                if "ticket_reviews" in tables:
+                    ticket_reviews = [
+                        dict(row)
+                        for row in conn.execute(
+                            "SELECT * FROM ticket_reviews ORDER BY received_at ASC, ticket_id ASC"
+                        ).fetchall()
+                    ]
+                if "review_actions" in tables:
+                    review_actions = [
+                        dict(row)
+                        for row in conn.execute(
+                            "SELECT * FROM review_actions ORDER BY created_at ASC, request_id ASC"
+                        ).fetchall()
+                    ]
+            finally:
+                conn.close()
 
     with get_control_session(immediate=True) as conn:
         record_audit_event(

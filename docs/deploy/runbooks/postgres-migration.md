@@ -95,12 +95,17 @@ The migration script always opens `--source-sqlite` in read-only mode (`mode=ro`
 
 ## 4. Dry-run and deterministic SQL export
 
+Choose `--schema-mode per-tenant` when migrating a tenant into the per-tenant PostgreSQL schema runtime used by `db/session.py` (for example Neon or Render deployments).
+Each tenant receives its own isolated PostgreSQL schema derived injectively by `db.postgres.postgres_tenant_schema(tenant_id)` containing `schema_migrations`, `incidents`, `ticket_reviews`, and `review_actions`.
+Use the default `--schema-mode shared` only when targeting shared `tenant_id`-scoped analytical or staging tables.
+
 Run a dry-run first to validate the source tenant schema (`schema_migrations`, `incidents`, `ticket_reviews`, `review_actions`) and capture baseline per-table row counts and SHA-256 content checksums:
 
 ```bash
 python scripts/migrate_sqlite_to_postgres.py \
   --source-sqlite "${SNAPSHOT_DIR}/nexus.db" \
   --tenant-id "${TENANT_ID}" \
+  --schema-mode per-tenant \
   --dry-run
 ```
 
@@ -111,10 +116,11 @@ Next, generate a deterministic, transactional, idempotent PostgreSQL SQL script 
 python scripts/migrate_sqlite_to_postgres.py \
   --source-sqlite "${SNAPSHOT_DIR}/nexus.db" \
   --tenant-id "${TENANT_ID}" \
+  --schema-mode per-tenant \
   --output-sql "${SNAPSHOT_DIR}/${TENANT_ID}.sql"
 ```
 
-Verify the generated SQL begins with `BEGIN;`, sets `client_encoding = 'UTF8'` and `standard_conforming_strings = on`, creates the multi-tenant tables and indexes with `IF NOT EXISTS`, writes tenant-scoped `ON CONFLICT (...) DO UPDATE` statements in foreign-key order (`tenant_schema_migrations`, `incidents`, `ticket_reviews`, `review_actions`), and ends with `COMMIT;`.
+Verify the generated SQL begins with `BEGIN;`, sets `client_encoding = 'UTF8'` and `standard_conforming_strings = on`, creates the isolated tenant schema with `CREATE SCHEMA IF NOT EXISTS`, switches `SET LOCAL search_path`, creates the tenant tables and indexes with `IF NOT EXISTS`, writes idempotent `ON CONFLICT (...) DO UPDATE` statements in foreign-key order (`schema_migrations`, `incidents`, `ticket_reviews`, `review_actions`), aligns the `incidents` serial sequence, and ends with `COMMIT;`.
 
 ## 5. Executing the live migration and verifying parity
 
@@ -136,6 +142,7 @@ export POSTGRES_DSN="postgresql://nexus_migrator:<password>@<pg-host>:5432/nexus
 python scripts/migrate_sqlite_to_postgres.py \
   --source-sqlite "${SNAPSHOT_DIR}/nexus.db" \
   --tenant-id "${TENANT_ID}" \
+  --schema-mode per-tenant \
   --target-dsn "${POSTGRES_DSN}" \
   --verify
 ```
@@ -150,6 +157,7 @@ psql "${POSTGRES_DSN}" -v ON_ERROR_STOP=1 -f "${SNAPSHOT_DIR}/${TENANT_ID}.sql"
 python scripts/migrate_sqlite_to_postgres.py \
   --source-sqlite "${SNAPSHOT_DIR}/nexus.db" \
   --tenant-id "${TENANT_ID}" \
+  --schema-mode per-tenant \
   --target-dsn "${POSTGRES_DSN}" \
   --verify-only
 ```

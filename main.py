@@ -1,3 +1,4 @@
+import asyncio
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -137,9 +138,11 @@ def create_app() -> FastAPI:
     @app.get("/ready")
     async def ready():
         """Readiness check for the database, data directory, disk space, and job worker."""
-        database_ok, database_detail = readiness.check_database()
-        directory_ok, directory_detail = readiness.check_data_directory()
-        disk_ok, disk_detail = readiness.check_disk_space()
+        database_ok, database_detail = await asyncio.to_thread(readiness.check_database)
+        directory_ok, directory_detail = await asyncio.to_thread(
+            readiness.check_data_directory
+        )
+        disk_ok, disk_detail = await asyncio.to_thread(readiness.check_disk_space)
 
         worker_status = worker.status()
         if not settings.JOB_WORKER_ENABLED:

@@ -25,7 +25,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from db.postgres import (
+    is_postgres_url,
+    normalize_postgres_url,
+    postgres_tenant_schema,
+    quote_pg_identifier,
+)
 from tenants.slugs import validate_tenant_id
+
+SUPPORTED_SCHEMA_MODES: tuple[str, ...] = ("shared", "per-tenant")
 
 
 class SourceSchemaError(ValueError):
@@ -49,10 +57,13 @@ class TableSpec:
     source_columns: tuple[str, ...]
     conflict_columns: tuple[str, ...]
     order_by_columns: tuple[str, ...]
+    include_tenant_id: bool = True
 
     @property
     def target_columns(self) -> tuple[str, ...]:
-        return ("tenant_id", *self.source_columns)
+        if self.include_tenant_id:
+            return ("tenant_id", *self.source_columns)
+        return self.source_columns
 
     @property
     def update_columns(self) -> tuple[str, ...]:
@@ -172,6 +183,128 @@ POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS idx_review_actions_tenant_ticket ON review_actions(tenant_id, ticket_id, created_at);",
 )
 
+# Per-tenant isolated schema specs matching migrations/postgres/tenant/0001_initial.sql
+# and db/session.py's per-tenant search_path runtime.
+PER_TENANT_TABLE_SPECS: tuple[TableSpec, ...] = (
+    TableSpec(
+        source_table="schema_migrations",
+        target_table="schema_migrations",
+        source_columns=("version", "applied_at"),
+        conflict_columns=("version",),
+        order_by_columns=("version",),
+        include_tenant_id=False,
+    ),
+    TableSpec(
+        source_table="incidents",
+        target_table="incidents",
+        source_columns=(
+            "id",
+            "ticket_id",
+            "customer_email",
+            "root_cause",
+            "confidence_pct",
+            "severity",
+            "affected_service",
+            "linear_issue_id",
+            "signals_used",
+            "brief_json",
+            "dispatched",
+            "resolved_at",
+            "created_at",
+        ),
+        conflict_columns=("ticket_id",),
+        order_by_columns=("ticket_id",),
+        include_tenant_id=False,
+    ),
+    TableSpec(
+        source_table="ticket_reviews",
+        target_table="ticket_reviews",
+        source_columns=(
+            "ticket_id",
+            "environment",
+            "message_body",
+            "received_at",
+            "resolved_at",
+        ),
+        conflict_columns=("ticket_id",),
+        order_by_columns=("ticket_id",),
+        include_tenant_id=False,
+    ),
+    TableSpec(
+        source_table="review_actions",
+        target_table="review_actions",
+        source_columns=(
+            "request_id",
+            "ticket_id",
+            "action",
+            "content",
+            "destination",
+            "created_at",
+        ),
+        conflict_columns=("request_id",),
+        order_by_columns=("request_id",),
+        include_tenant_id=False,
+    ),
+)
+
+PER_TENANT_POSTGRES_DDL_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS schema_migrations (
+    version TEXT PRIMARY KEY,
+    applied_at TEXT NOT NULL DEFAULT (to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
+);""",
+    """CREATE TABLE IF NOT EXISTS incidents (
+    id BIGSERIAL PRIMARY KEY,
+    ticket_id TEXT NOT NULL UNIQUE,
+    customer_email TEXT,
+    root_cause TEXT,
+    confidence_pct INTEGER,
+    severity TEXT,
+    affected_service TEXT,
+    linear_issue_id TEXT,
+    signals_used TEXT,
+    brief_json TEXT,
+    dispatched INTEGER DEFAULT 0,
+    resolved_at TEXT,
+    created_at TEXT DEFAULT (to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS'))
+);""",
+    """CREATE TABLE IF NOT EXISTS ticket_reviews (
+    ticket_id TEXT PRIMARY KEY REFERENCES incidents(ticket_id),
+    environment TEXT NOT NULL,
+    message_body TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    resolved_at TEXT
+);""",
+    """CREATE TABLE IF NOT EXISTS review_actions (
+    request_id TEXT PRIMARY KEY,
+    ticket_id TEXT NOT NULL REFERENCES ticket_reviews(ticket_id),
+    action TEXT NOT NULL,
+    content TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"'))
+);""",
+    "CREATE INDEX IF NOT EXISTS idx_incidents_customer ON incidents(customer_email);",
+    "CREATE INDEX IF NOT EXISTS idx_incidents_service ON incidents(affected_service);",
+    "CREATE INDEX IF NOT EXISTS idx_incidents_cause ON incidents(root_cause);",
+)
+
+_PER_TENANT_SEQUENCE_SYNC_SQL = (
+    "SELECT setval(pg_get_serial_sequence('incidents', 'id'), "
+    "COALESCE((SELECT MAX(id) FROM incidents), 1), true);"
+)
+
+
+def _validate_schema_mode(schema_mode: str) -> str:
+    if schema_mode not in SUPPORTED_SCHEMA_MODES:
+        raise ValueError(
+            f"Unsupported schema_mode {schema_mode!r}; expected one of {', '.join(SUPPORTED_SCHEMA_MODES)}"
+        )
+    return schema_mode
+
+
+def _specs_for_mode(schema_mode: str) -> tuple[TableSpec, ...]:
+    mode = _validate_schema_mode(schema_mode)
+    return PER_TENANT_TABLE_SPECS if mode == "per-tenant" else TENANT_TABLE_SPECS
+
 
 @dataclass(frozen=True)
 class TableDigest:
@@ -208,17 +341,23 @@ class TenantSnapshot:
     source_path: Path
     tables: dict[str, TableSnapshot]
     manifest_sha256: str
+    schema_mode: str = "shared"
+    target_schema: str | None = None
 
     def summary_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "tenant_id": self.tenant_id,
             "source_sqlite": str(self.source_path),
+            "schema_mode": self.schema_mode,
             "manifest_sha256": self.manifest_sha256,
             "total_rows": sum(t.digest.row_count for t in self.tables.values()),
             "tables": {
                 name: snap.digest.to_dict() for name, snap in self.tables.items()
             },
         }
+        if self.target_schema is not None:
+            payload["target_schema"] = self.target_schema
+        return payload
 
 
 @dataclass(frozen=True)
@@ -256,11 +395,14 @@ class MigrationReport:
     total_rows: int
     tables: dict[str, dict[str, Any]]
     verification: VerificationReport | None = None
+    schema_mode: str = "shared"
+    target_schema: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "tenant_id": self.tenant_id,
             "source_sqlite": self.source_sqlite,
+            "schema_mode": self.schema_mode,
             "dry_run": self.dry_run,
             "output_sql": self.output_sql,
             "executed_target": self.executed_target,
@@ -268,6 +410,8 @@ class MigrationReport:
             "total_rows": self.total_rows,
             "tables": self.tables,
         }
+        if self.target_schema is not None:
+            payload["target_schema"] = self.target_schema
         if self.verification is not None:
             payload["verification"] = self.verification.to_dict()
         return payload
@@ -367,9 +511,18 @@ def _validate_source_schema(conn: sqlite3.Connection) -> None:
 def extract_tenant_snapshot(
     source_sqlite: str | Path,
     tenant_id: str,
+    *,
+    schema_mode: str = "shared",
 ) -> TenantSnapshot:
     """Read and validate a tenant SQLite database in read-only mode."""
     validated_tenant_id = validate_tenant_id(tenant_id)
+    validated_mode = _validate_schema_mode(schema_mode)
+    specs = _specs_for_mode(validated_mode)
+    target_schema = (
+        postgres_tenant_schema(validated_tenant_id)
+        if validated_mode == "per-tenant"
+        else None
+    )
     resolved_path = Path(source_sqlite).expanduser().resolve()
 
     conn = _open_sqlite_readonly(resolved_path)
@@ -378,17 +531,23 @@ def extract_tenant_snapshot(
         tables: dict[str, TableSnapshot] = {}
         digests: list[TableDigest] = []
 
-        for spec in TENANT_TABLE_SPECS:
+        for spec in specs:
             select_cols = ", ".join(spec.source_columns)
             order_cols = ", ".join(f"{col} ASC" for col in spec.order_by_columns)
             raw_rows = conn.execute(
                 f"SELECT {select_cols} FROM {spec.source_table} ORDER BY {order_cols}"
             ).fetchall()
 
-            tenant_rows = tuple(
-                (validated_tenant_id, *(_validate_row_cells(row)))
-                for row in raw_rows
-            )
+            if spec.include_tenant_id:
+                tenant_rows = tuple(
+                    (validated_tenant_id, *(_validate_row_cells(row)))
+                    for row in raw_rows
+                )
+            else:
+                tenant_rows = tuple(
+                    _validate_row_cells(row)
+                    for row in raw_rows
+                )
             sha256 = compute_table_sha256(tenant_rows)
             digest = TableDigest(
                 source_table=spec.source_table,
@@ -411,6 +570,8 @@ def extract_tenant_snapshot(
         source_path=resolved_path,
         tables=tables,
         manifest_sha256=manifest_sha256,
+        schema_mode=validated_mode,
+        target_schema=target_schema,
     )
 
 
@@ -476,12 +637,21 @@ def _build_upsert_sql(spec: TableSpec, placeholders: Sequence[str]) -> str:
 
 def render_postgres_sql(snapshot: TenantSnapshot) -> str:
     """Render a deterministic, transactional, idempotent Postgres SQL migration script."""
+    specs = _specs_for_mode(snapshot.schema_mode)
+    ddl_statements = (
+        PER_TENANT_POSTGRES_DDL_STATEMENTS
+        if snapshot.schema_mode == "per-tenant"
+        else POSTGRES_DDL_STATEMENTS
+    )
     lines: list[str] = [
         "-- NEXUS tenant SQLite-to-Postgres migration script",
         f"-- tenant_id: {snapshot.tenant_id}",
-        f"-- manifest_sha256: {snapshot.manifest_sha256}",
+        f"-- schema_mode: {snapshot.schema_mode}",
     ]
-    for spec in TENANT_TABLE_SPECS:
+    if snapshot.target_schema is not None:
+        lines.append(f"-- target_schema: {snapshot.target_schema}")
+    lines.append(f"-- manifest_sha256: {snapshot.manifest_sha256}")
+    for spec in specs:
         digest = snapshot.tables[spec.target_table].digest
         lines.append(
             f"-- table {digest.target_table}: rows={digest.row_count} sha256={digest.sha256}"
@@ -494,21 +664,36 @@ def render_postgres_sql(snapshot: TenantSnapshot) -> str:
             "SET client_encoding = 'UTF8';",
             "SET standard_conforming_strings = on;",
             "",
-            "-- Schema DDL (idempotent)",
         ]
     )
 
-    for ddl in POSTGRES_DDL_STATEMENTS:
+    if snapshot.schema_mode == "per-tenant":
+        schema_name = snapshot.target_schema or postgres_tenant_schema(snapshot.tenant_id)
+        quoted_schema = quote_pg_identifier(schema_name)
+        lines.extend(
+            [
+                f"CREATE SCHEMA IF NOT EXISTS {quoted_schema};",
+                f"SET LOCAL search_path TO {quoted_schema};",
+                "",
+            ]
+        )
+
+    lines.append("-- Schema DDL (idempotent)")
+    for ddl in ddl_statements:
         lines.append(ddl)
         lines.append("")
 
     lines.append("-- Tenant data (idempotent upserts in foreign-key order)")
-    for spec in TENANT_TABLE_SPECS:
+    for spec in specs:
         table_snap = snapshot.tables[spec.target_table]
         lines.append(f"-- {spec.target_table} ({table_snap.digest.row_count} rows)")
         for row in table_snap.rows:
             literals = [format_pg_literal(cell) for cell in row]
             lines.append(_build_upsert_sql(spec, literals))
+        lines.append("")
+
+    if snapshot.schema_mode == "per-tenant":
+        lines.append(_PER_TENANT_SEQUENCE_SYNC_SQL)
         lines.append("")
 
     lines.append("COMMIT;")
@@ -527,12 +712,13 @@ def write_postgres_sql(snapshot: TenantSnapshot, output_path: str | Path) -> Pat
 
 def _connect_postgres(target_dsn: str) -> Any:
     """Lazily import psycopg (v3) or psycopg2 and open a Postgres connection."""
+    dsn = normalize_postgres_url(target_dsn) if is_postgres_url(target_dsn) else target_dsn
     for driver_name in ("psycopg", "psycopg2"):
         try:
             driver = importlib.import_module(driver_name)
         except ImportError:
             continue
-        return driver.connect(target_dsn)
+        return driver.connect(dsn)
 
     raise RuntimeError(
         "Live Postgres execution (--target-dsn) requires either 'psycopg' (v3) "
@@ -565,13 +751,28 @@ def execute_postgres_migration(
     conn = _connect_postgres(target_dsn) if owns_conn else target_conn
     placeholder = _detect_placeholder(conn)
 
+    specs = _specs_for_mode(snapshot.schema_mode)
+    ddl_statements = (
+        PER_TENANT_POSTGRES_DDL_STATEMENTS
+        if snapshot.schema_mode == "per-tenant"
+        else POSTGRES_DDL_STATEMENTS
+    )
+
     try:
         cursor = conn.cursor()
         try:
-            for ddl in POSTGRES_DDL_STATEMENTS:
+            if snapshot.schema_mode == "per-tenant":
+                schema_name = snapshot.target_schema or postgres_tenant_schema(
+                    snapshot.tenant_id
+                )
+                quoted_schema = quote_pg_identifier(schema_name)
+                cursor.execute(f"CREATE SCHEMA IF NOT EXISTS {quoted_schema}")
+                cursor.execute(f"SET LOCAL search_path TO {quoted_schema}")
+
+            for ddl in ddl_statements:
                 cursor.execute(ddl)
 
-            for spec in TENANT_TABLE_SPECS:
+            for spec in specs:
                 table_snap = snapshot.tables[spec.target_table]
                 if not table_snap.rows:
                     continue
@@ -579,6 +780,9 @@ def execute_postgres_migration(
                 upsert_sql = _build_upsert_sql(spec, placeholders)
                 for row in table_snap.rows:
                     cursor.execute(upsert_sql, row)
+
+            if snapshot.schema_mode == "per-tenant":
+                cursor.execute(_PER_TENANT_SEQUENCE_SYNC_SQL)
         finally:
             cursor.close()
         conn.commit()
@@ -614,6 +818,8 @@ def verify_postgres_migration(
     conn = _connect_postgres(target_dsn) if owns_conn else target_conn
     placeholder = _detect_placeholder(conn)
 
+    specs = _specs_for_mode(snapshot.schema_mode)
+
     try:
         cursor = conn.cursor()
         target_digests: list[TableDigest] = []
@@ -621,15 +827,29 @@ def verify_postgres_migration(
         mismatches: list[dict[str, Any]] = []
 
         try:
-            for spec in TENANT_TABLE_SPECS:
+            if snapshot.schema_mode == "per-tenant":
+                schema_name = snapshot.target_schema or postgres_tenant_schema(
+                    snapshot.tenant_id
+                )
+                quoted_schema = quote_pg_identifier(schema_name)
+                cursor.execute(f"SET LOCAL search_path TO {quoted_schema}")
+
+            for spec in specs:
                 source_digest = snapshot.tables[spec.target_table].digest
                 select_cols = ", ".join(spec.target_columns)
                 order_cols = ", ".join(f"{col} ASC" for col in spec.order_by_columns)
-                query = (
-                    f"SELECT {select_cols} FROM {spec.target_table} "
-                    f"WHERE tenant_id = {placeholder} ORDER BY {order_cols}"
-                )
-                cursor.execute(query, (snapshot.tenant_id,))
+                if spec.include_tenant_id:
+                    query = (
+                        f"SELECT {select_cols} FROM {spec.target_table} "
+                        f"WHERE tenant_id = {placeholder} ORDER BY {order_cols}"
+                    )
+                    cursor.execute(query, (snapshot.tenant_id,))
+                else:
+                    query = (
+                        f"SELECT {select_cols} FROM {spec.target_table} "
+                        f"ORDER BY {order_cols}"
+                    )
+                    cursor.execute(query)
                 target_rows = cursor.fetchall()
                 target_sha256 = compute_table_sha256(target_rows)
                 target_digest = TableDigest(
@@ -691,6 +911,7 @@ def migrate_tenant_sqlite_to_postgres(
     source_sqlite: str | Path,
     tenant_id: str,
     *,
+    schema_mode: str = "shared",
     output_sql: str | Path | None = None,
     target_dsn: str | None = None,
     target_conn: Any | None = None,
@@ -699,7 +920,11 @@ def migrate_tenant_sqlite_to_postgres(
     verify_only: bool = False,
 ) -> MigrationReport:
     """High-level orchestration API for dry-run, SQL export, live migration, and verification."""
-    snapshot = extract_tenant_snapshot(source_sqlite, tenant_id)
+    snapshot = extract_tenant_snapshot(
+        source_sqlite,
+        tenant_id,
+        schema_mode=schema_mode,
+    )
 
     written_sql_path: str | None = None
     executed_target = False
@@ -738,6 +963,8 @@ def migrate_tenant_sqlite_to_postgres(
             name: snap.digest.to_dict() for name, snap in snapshot.tables.items()
         },
         verification=verification_report,
+        schema_mode=snapshot.schema_mode,
+        target_schema=snapshot.target_schema,
     )
 
 
@@ -757,6 +984,16 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--tenant-id",
         required=True,
         help="Validated NEXUS tenant_id (e.g. ten_a1b2c3d4e5f60708).",
+    )
+    parser.add_argument(
+        "--schema-mode",
+        choices=SUPPORTED_SCHEMA_MODES,
+        default="shared",
+        help=(
+            "Target PostgreSQL layout: 'per-tenant' creates and populates the isolated "
+            "per-tenant schema read by db/session.py; 'shared' (default) writes to "
+            "shared tenant_id-scoped tables."
+        ),
     )
     parser.add_argument(
         "--output-sql",
@@ -800,6 +1037,7 @@ def main(argv: list[str] | None = None) -> int:
         report = migrate_tenant_sqlite_to_postgres(
             source_sqlite=args.source_sqlite,
             tenant_id=args.tenant_id,
+            schema_mode=args.schema_mode,
             output_sql=args.output_sql,
             target_dsn=args.target_dsn,
             dry_run=args.dry_run,

@@ -1,0 +1,86 @@
+# NEXUS Backend Render Blueprint (Free Tier)
+#
+# Architecture notes:
+# - Uses the production multi-stage Dockerfile with a single uvicorn worker
+#   (--workers 1) per ADR 0008 because in-process SSE subscribers and the
+#   durable job runner share one process.
+# - Render injects PORT automatically at runtime; Dockerfile binds 0.0.0.0:$PORT
+#   and runs health checks against /health.
+# - Render Free services sleep after 15 minutes of inactivity (30-50s cold start
+#   on the first wake request). Durable state lives in Neon Free PostgreSQL so
+#   restarts and cold starts never lose data.
+# - Fill all `sync: false` environment variables in the Render Dashboard on
+#   initial Blueprint sync. Never commit real secrets to this file.
+# - Optional overrides not prompted by default: set RESEND_API_KEY (with
+#   EMAIL_PROVIDER=resend) if using Resend instead of Brevo, or DATABASE_URL if
+#   separating tenant storage from CONTROL_DATABASE_URL.
+
+services:
+  - type: web
+    name: nexus-api
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    plan: free
+    autoDeploy: true
+    healthCheckPath: /health
+    envVars:
+      # --- Safe non-secret production defaults ---
+      - key: PRODUCTION_MODE
+        value: "true"
+      - key: DEMO_MODE
+        value: "false"
+      - key: SINGLE_HOST_MODE
+        value: "true"
+      - key: BASE_DOMAIN
+        value: ""
+      - key: DOCS_ENABLED
+        value: "false"
+      - key: SECURE_HEADERS
+        value: "true"
+      - key: RATE_LIMIT_ENABLED
+        value: "true"
+      - key: TRUST_PROXY_HEADERS
+        value: "true"
+      - key: FORWARDED_ALLOW_IPS
+        value: "*"
+      - key: JOB_WORKER_ENABLED
+        value: "true"
+      - key: JOB_MAX_CONCURRENCY
+        value: "2"
+      - key: SIGNUP_ENABLED
+        value: "true"
+      - key: EMAIL_PROVIDER
+        value: "brevo"
+      - key: TURNSTILE_ENABLED
+        value: "false"
+      - key: LOG_LEVEL
+        value: "INFO"
+
+      # --- Secrets and deployment-specific values (configure in Render Dashboard) ---
+      # Neon Free PostgreSQL URL (postgresql://...?sslmode=require).
+      - key: CONTROL_DATABASE_URL
+        sync: false
+      # 32-byte AES-256-GCM master key (generate via: openssl rand -hex 32).
+      - key: NEXUS_MASTER_KEY
+        sync: false
+      # Canonical frontend origin served by Vercel (https://YOUR_VERCEL_APP.vercel.app).
+      - key: APP_PUBLIC_URL
+        sync: false
+      # Comma-separated hostnames (YOUR_VERCEL_APP.vercel.app,YOUR_RENDER_APP.onrender.com).
+      - key: ALLOWED_HOSTS
+        sync: false
+      # Verified sender address for Brevo or Resend transactional emails.
+      - key: EMAIL_FROM
+        sync: false
+      # Brevo API key (leave blank only when EMAIL_PROVIDER=none during smoke tests).
+      - key: BREVO_API_KEY
+        sync: false
+      # Leave empty when using Vercel same-origin rewrites; never set "*".
+      - key: CORS_ALLOW_ORIGINS
+        sync: false
+      # Optional Cloudflare Turnstile site key (required when TURNSTILE_ENABLED=true).
+      - key: TURNSTILE_SITE_KEY
+        sync: false
+      # Optional Cloudflare Turnstile secret key (required when TURNSTILE_ENABLED=true).
+      - key: TURNSTILE_SECRET_KEY
+        sync: false

@@ -52,6 +52,7 @@ FastAPI, one uvicorn worker
 | [0010](decisions/0010-security-hardening.md) | Security baseline and current implementation status | Accepted |
 | [0011](decisions/0011-observability-and-operations.md) | Free observability and operator runbooks | Accepted |
 | [0012](decisions/0012-scaling-path-redis-worker-postgres.md) | Redis, worker, and Postgres scaling triggers | Proposed |
+| [0013](decisions/0013-vercel-render-neon-zero-cost-deployment.md) | Supplemental zero-cost cloud deployment on Vercel, Render, and Neon | Accepted |
 
 ## Research and runbooks
 
@@ -59,6 +60,7 @@ FastAPI, one uvicorn worker
 - [Phase 0 browser checklist](runbooks/phase-0-browser-checklist.md) lists what the user must do with a browser and what the agent can do when present.
 - [Security baseline](runbooks/security-baseline.md) maps implemented and deferred controls to issues.
 - [Coral Linux spike](runbooks/coral-linux-spike.md) contains exact commands and the decision rule.
+- [Vercel + Render + Neon zero-cost runbook](runbooks/vercel-render-neon.md) provides a step-by-step zero-card deployment guide using Neon Free PostgreSQL, Render Free Docker hosting, and Vercel Free same-origin API proxying.
 
 ## What is implemented today
 

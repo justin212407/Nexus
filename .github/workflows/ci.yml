@@ -75,6 +75,28 @@ jobs:
           docker run --rm \
             -v "$PWD/deploy/Caddyfile.local:/etc/caddy/Caddyfile:ro" \
             caddy:2.8-alpine caddy validate --config /etc/caddy/Caddyfile
+      - name: Validate Render, Vercel, and cloud env manifests
+        run: |
+          python3 -c '
+          import json, pathlib
+          vercel = json.loads(pathlib.Path("frontend/vercel.json").read_text(encoding="utf-8"))
+          assert vercel.get("framework") == "vite", "frontend/vercel.json must specify framework=vite"
+          rewrites = vercel.get("rewrites")
+          assert isinstance(rewrites, list) and len(rewrites) > 1, "frontend/vercel.json must define rewrites"
+          assert rewrites[-1] == {"source": "/(.*)", "destination": "/index.html"}, "SPA fallback must be last rewrite"
+          env_text = pathlib.Path(".env.cloud.example").read_text(encoding="utf-8")
+          for required in ("CONTROL_DATABASE_URL=", "NEXUS_MASTER_KEY=", "PRODUCTION_MODE=true", "SINGLE_HOST_MODE=true", "APP_PUBLIC_URL=", "ALLOWED_HOSTS="):
+              assert required in env_text, f"Missing {required} in .env.cloud.example"
+          '
+          if python3 -c "import yaml" 2>/dev/null; then
+            python3 -c '
+            import pathlib, yaml
+            render = yaml.safe_load(pathlib.Path("render.yaml").read_text(encoding="utf-8"))
+            assert isinstance(render, dict) and isinstance(render.get("services"), list) and render["services"], "render.yaml must define services"
+            '
+          else
+            ruby -ryaml -e 'render = YAML.safe_load(File.read("render.yaml")); raise "invalid render.yaml" unless render.is_a?(Hash) && render["services"].is_a?(Array) && !render["services"].empty?'
+          fi
       - name: Run local encrypted backup and restore drill
         run: |
           tmp_root="$(mktemp -d)"

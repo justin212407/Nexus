@@ -13,8 +13,19 @@ from pathlib import Path
 from typing import Any
 
 from config import settings
-from db.control import control_database_path, get_control_session, init_control_db
+from db.control import (
+    control_db_exists,
+    get_control_session,
+    init_control_db,
+    is_postgres_tenant_db,
+    postgres_tenant_database_url,
+)
 from db.migrations import MigrationResult, migrate_tenant_db
+from db.postgres import (
+    open_postgres_connection,
+    postgres_tenant_schema,
+    quote_pg_identifier,
+)
 from security.hosts import normalize_host
 from tenants.errors import (
     TenantError,
@@ -101,7 +112,7 @@ def get_tenant_by_id(tenant_id: str) -> TenantRecord | None:
     except TenantNotFoundError:
         return None
 
-    if not control_database_path().exists():
+    if not control_db_exists():
         return None
 
     with get_control_session() as conn:
@@ -114,7 +125,7 @@ def get_tenant_by_id(tenant_id: str) -> TenantRecord | None:
 
 def get_tenant_by_slug(slug: str) -> TenantRecord | None:
     """Look up a tenant by slug from the control database."""
-    if not slug or not control_database_path().exists():
+    if not slug or not control_db_exists():
         return None
 
     with get_control_session() as conn:
@@ -132,7 +143,7 @@ def get_tenant_by_custom_domain(
 ) -> TenantRecord | None:
     """Look up a tenant by normalized custom domain."""
     normalized = normalize_host(domain)
-    if not normalized or not control_database_path().exists():
+    if not normalized or not control_db_exists():
         return None
 
     query = "SELECT * FROM tenants WHERE custom_domain = ?"
@@ -146,7 +157,7 @@ def get_tenant_by_custom_domain(
 
 def list_tenants(*, include_deleted: bool = False) -> list[TenantRecord]:
     """List tenants registered in the control database."""
-    if not control_database_path().exists():
+    if not control_db_exists():
         return []
 
     query = "SELECT * FROM tenants"
@@ -162,7 +173,7 @@ def list_tenants(*, include_deleted: bool = False) -> list[TenantRecord]:
 def resolve_tenant_for_host(raw_host: str | None) -> TenantRecord | None:
     """Resolve a tenant from an HTTP Host header via subdomain or verified custom domain."""
     host = normalize_host(raw_host)
-    if not host or not control_database_path().exists():
+    if not host or not control_db_exists():
         return None
 
     base_domain = settings.BASE_DOMAIN.strip().lower().rstrip(".")
@@ -258,9 +269,32 @@ def create_tenant(
             record = _row_to_record(inserted)
             created_new = True
 
-    db_path = tenant_db_path(record.id)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    migration_result = migrate_tenant_db(db_path, tenant_id=record.id)
+    if is_postgres_tenant_db():
+        try:
+            migration_result = migrate_tenant_db(None, tenant_id=record.id)
+        except Exception:
+            if created_new:
+                try:
+                    schema = postgres_tenant_schema(record.id)
+                    quoted_schema = quote_pg_identifier(schema)
+                    pg_conn = open_postgres_connection(postgres_tenant_database_url())
+                    try:
+                        pg_conn.execute_raw(
+                            f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE"
+                        )
+                        pg_conn.commit()
+                    finally:
+                        pg_conn.close()
+                except Exception:
+                    logger.warning(
+                        "tenant_schema_rollback_failed tenant_id=%s",
+                        record.id,
+                    )
+            raise
+    else:
+        db_path = tenant_db_path(record.id)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        migration_result = migrate_tenant_db(db_path, tenant_id=record.id)
 
     if status != "pending" and (created_new or record.status == "pending"):
         now = _utc_now()
@@ -386,6 +420,39 @@ def delete_tenant(tenant_id: str, *, archive: bool = True) -> dict[str, Any]:
                WHERE id = ?""",
             (now, deleted_at, validated_id),
         )
+
+    if is_postgres_tenant_db():
+        schema = postgres_tenant_schema(validated_id)
+        quoted_schema = quote_pg_identifier(schema)
+        pg_conn = open_postgres_connection(postgres_tenant_database_url())
+        try:
+            existed = (
+                pg_conn.execute(
+                    "SELECT 1 FROM information_schema.schemata WHERE schema_name = ?",
+                    (schema,),
+                ).fetchone()
+                is not None
+            )
+            pg_conn.execute_raw(f"DROP SCHEMA IF EXISTS {quoted_schema} CASCADE")
+            pg_conn.commit()
+        except Exception:
+            pg_conn.rollback()
+            raise
+        finally:
+            pg_conn.close()
+
+        logger.info(
+            "tenant_deleted tenant_id=%s archived=False data_removed=%s",
+            validated_id,
+            existed,
+        )
+        return {
+            "tenant_id": validated_id,
+            "status": "deleted",
+            "archived": False,
+            "archived_path": None,
+            "data_removed": existed,
+        }
 
     tenant_dir = tenant_dir_path(validated_id)
     archived_path: Path | None = None

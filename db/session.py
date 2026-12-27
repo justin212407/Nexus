@@ -1,13 +1,26 @@
-"""Per-tenant SQLite session routing and startup database initialization."""
+"""Per-tenant session routing (SQLite or PostgreSQL schemas) and DB startup."""
+
+from __future__ import annotations
 
 import logging
 import sqlite3
 from contextlib import contextmanager
-from typing import Generator
+from typing import Any, Generator
 
 from config import settings
-from db.control import get_control_session, init_control_db, sqlite_path_from_url
+from db.control import (
+    get_control_session,
+    init_control_db,
+    is_postgres_tenant_db,
+    postgres_tenant_database_url,
+    sqlite_path_from_url,
+)
 from db.migrations import migrate_all_tenants
+from db.postgres import (
+    open_postgres_connection,
+    postgres_tenant_schema,
+    quote_pg_identifier,
+)
 from tenants.context import require_current_tenant
 from tenants.errors import TenantNotFoundError, TenantStatusError
 from tenants.service import (
@@ -29,6 +42,9 @@ def _import_legacy_database_if_needed(default_tenant_id: str) -> int:
     once into the default tenant DB when that DB has no incidents yet, leaving
     the original file untouched for safe rollback.
     """
+    if is_postgres_tenant_db():
+        return 0
+
     raw_url = (settings.DATABASE_URL or "").strip()
     if not raw_url:
         return 0
@@ -132,11 +148,18 @@ def init_db() -> dict:
         if default_tenant.id not in tenant_results:
             from db.migrations import migrate_tenant_db
 
-            tenant_results[default_tenant.id] = migrate_tenant_db(
-                tenant_db_path(default_tenant.id),
-                tenant_id=default_tenant.id,
-            )
-        _import_legacy_database_if_needed(default_tenant.id)
+            if is_postgres_tenant_db():
+                tenant_results[default_tenant.id] = migrate_tenant_db(
+                    None,
+                    tenant_id=default_tenant.id,
+                )
+            else:
+                tenant_results[default_tenant.id] = migrate_tenant_db(
+                    tenant_db_path(default_tenant.id),
+                    tenant_id=default_tenant.id,
+                )
+        if not is_postgres_tenant_db():
+            _import_legacy_database_if_needed(default_tenant.id)
 
     return {
         "control": control_result,
@@ -144,36 +167,58 @@ def init_db() -> dict:
     }
 
 
-def _resolve_active_tenant_db_path():
-    ctx = require_current_tenant()
-    tenant_id = validate_tenant_id(ctx.tenant_id)
+def _resolve_active_tenant(tenant_id: str | None = None):
+    raw_tenant_id = (
+        tenant_id if tenant_id is not None else require_current_tenant().tenant_id
+    )
+    validated_id = validate_tenant_id(raw_tenant_id)
 
-    tenant = get_tenant_by_id(tenant_id)
+    tenant = get_tenant_by_id(validated_id)
     if tenant is None:
-        raise TenantNotFoundError(f"Unknown tenant: {tenant_id}")
+        raise TenantNotFoundError(f"Unknown tenant: {validated_id}")
 
     if tenant.status not in USABLE_TENANT_STATUSES:
         raise TenantStatusError(
             f"Tenant '{tenant.id}' is not accessible (status={tenant.status})"
         )
 
+    return tenant
+
+
+def _resolve_active_tenant_db_path(tenant_id: str | None = None):
+    tenant = _resolve_active_tenant(tenant_id)
     db_path = tenant_db_path(tenant.id)
     if not db_path.exists():
         raise TenantNotFoundError(
             f"Database file does not exist for tenant '{tenant.id}'"
         )
-
     return db_path
 
 
 @contextmanager
-def get_session() -> Generator[sqlite3.Connection, None, None]:
-    """Open a transactional SQLite connection for the active tenant in context.
+def get_session(tenant_id: str | None = None) -> Generator[Any, None, None]:
+    """Open a transactional connection for the active (or specified) tenant.
 
     Refuses to open any database when tenant context is missing, unknown,
-    suspended, deleted, or missing its provisioned database file.
+    suspended, deleted, or missing its provisioned SQLite database file.
     """
-    db_path = _resolve_active_tenant_db_path()
+    if is_postgres_tenant_db():
+        tenant = _resolve_active_tenant(tenant_id)
+        schema = postgres_tenant_schema(tenant.id)
+        quoted_schema = quote_pg_identifier(schema)
+        conn = open_postgres_connection(postgres_tenant_database_url())
+        try:
+            conn.execute_raw(f"SET LOCAL search_path TO {quoted_schema}")
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return
+
+    db_path = _resolve_active_tenant_db_path(tenant_id)
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")

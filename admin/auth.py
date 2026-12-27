@@ -23,7 +23,12 @@ from auth.sessions import (
     utc_now,
 )
 from config import settings
-from db.control import control_database_path, get_control_session, init_control_db
+from db.control import (
+    DATABASE_INTEGRITY_ERRORS,
+    control_db_exists,
+    get_control_session,
+    init_control_db,
+)
 from security.hosts import normalize_host
 
 _EMAIL_PATTERN = re.compile(
@@ -119,7 +124,7 @@ def create_platform_admin(
         raise ValueError(f"Invalid platform admin status: {status!r}")
 
     password_digest = hash_password(password)
-    if not control_database_path().exists():
+    if not control_db_exists():
         init_control_db()
 
     admin_id = f"adm_{uuid.uuid4().hex[:16]}"
@@ -133,7 +138,7 @@ def create_platform_admin(
                    VALUES (?, ?, ?, ?, ?, ?)""",
                 (admin_id, normalized_email, password_digest, status, now_str, now_str),
             )
-        except sqlite3.IntegrityError as exc:
+        except DATABASE_INTEGRITY_ERRORS as exc:
             raise ValueError("Platform admin with this email already exists") from exc
 
         row = conn.execute(
@@ -197,7 +202,7 @@ def validate_admin_session_token(
     raw_token: str | None,
 ) -> AuthenticatedAdminSession | None:
     """Validate an opaque platform admin session token against admin_sessions."""
-    if not raw_token or not control_database_path().exists():
+    if not raw_token or not control_db_exists():
         return None
 
     token_digest = hash_token(raw_token)
@@ -316,7 +321,7 @@ def authenticate_platform_admin(
         )
 
     admin_row = None
-    if control_database_path().exists():
+    if control_db_exists():
         with get_control_session() as conn:
             admin_row = conn.execute(
                 """SELECT id, email, password_hash, status, created_at, updated_at
@@ -330,7 +335,7 @@ def authenticate_platform_admin(
 
     if admin_row is None or not password_ok or admin_row["status"] != "active":
         auth_rate_limiter.record_login_failure(_ADMIN_LOCKOUT_SCOPE, normalized_email)
-        if control_database_path().exists():
+        if control_db_exists():
             record_audit_event(
                 action="admin.login_failed",
                 actor_type="anonymous",

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from db.control import control_database_path, get_control_session
+from db.control import control_db_exists, get_control_session
 from tenants.errors import TenantError, TenantNotFoundError
 from tenants.secrets import (
     SUPPORTED_PLAN_TIERS,
@@ -216,7 +216,7 @@ def get_tenant_quota_usage(
             "monthly_tickets": monthly_tickets,
         }
 
-    if not control_database_path().exists():
+    if not control_db_exists():
         raise TenantNotFoundError(f"Unknown tenant: {validated_tenant_id}")
 
     with get_control_session() as owned_conn:
@@ -313,7 +313,7 @@ def check_and_record_webhook_quota(
 def rollback_quota_events(event_ids: tuple[str, ...] | list[str]) -> None:
     """Remove recorded quota events when a concurrent duplicate job race occurs."""
     cleaned = [eid for eid in event_ids if isinstance(eid, str) and eid]
-    if not cleaned or not control_database_path().exists():
+    if not cleaned or not control_db_exists():
         return
     placeholders = ",".join("?" for _ in cleaned)
     with get_control_session(immediate=True) as conn:

@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import sqlite3
-
 from fastapi import APIRouter, HTTPException, Query
 
 from config import settings
+from db.control import DATABASE_OPERATIONAL_ERRORS
 from security.hosts import normalize_host
 from tenants.service import USABLE_TENANT_STATUSES, resolve_tenant_for_host
 
@@ -44,7 +43,7 @@ def caddy_allow_domain(domain: str | None = Query(default=None)):
 
     try:
         tenant = resolve_tenant_for_host(normalized)
-    except sqlite3.OperationalError:
+    except DATABASE_OPERATIONAL_ERRORS:
         tenant = None
 
     if tenant is not None and tenant.status in USABLE_TENANT_STATUSES:

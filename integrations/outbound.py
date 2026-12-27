@@ -18,7 +18,11 @@ import httpx
 
 from auth.audit import record_audit_event
 from config import settings
-from db.control import control_database_path, get_control_session
+from db.control import (
+    DATABASE_INTEGRITY_ERRORS,
+    control_db_exists,
+    get_control_session,
+)
 from tenants.secrets import (
     SecretError,
     get_tenant_provider_settings,
@@ -122,7 +126,7 @@ def get_outbound_delivery_by_request(
     """Fetch an exact outbound delivery row by (tenant_id, request_id)."""
     validated_tenant_id = validate_tenant_id(tenant_id)
     cleaned_req_id = str(request_id or "").strip()
-    if not cleaned_req_id or not control_database_path().exists():
+    if not cleaned_req_id or not control_db_exists():
         return None
     with get_control_session() as conn:
         row = conn.execute(
@@ -158,6 +162,7 @@ def reserve_outbound_delivery(
     now = _utc_now()
 
     with get_control_session(immediate=True) as conn:
+        conn.execute("SAVEPOINT reserve_outbound")
         try:
             conn.execute(
                 """INSERT INTO outbound_deliveries
@@ -177,7 +182,10 @@ def reserve_outbound_delivery(
                     now,
                 ),
             )
-        except sqlite3.IntegrityError:
+            conn.execute("RELEASE SAVEPOINT reserve_outbound")
+        except DATABASE_INTEGRITY_ERRORS:
+            conn.execute("ROLLBACK TO SAVEPOINT reserve_outbound")
+            conn.execute("RELEASE SAVEPOINT reserve_outbound")
             existing = conn.execute(
                 """SELECT id, tenant_id, ticket_id, channel, destination, status,
                           request_id, payload_hash, external_id, http_status,
@@ -1005,7 +1013,7 @@ def list_outbound_deliveries(
     validated_tenant_id = validate_tenant_id(tenant_id)
     bounded_limit = max(1, min(int(limit), 200))
 
-    if not control_database_path().exists():
+    if not control_db_exists():
         return []
 
     params: list[Any] = [validated_tenant_id]
@@ -1022,7 +1030,7 @@ def list_outbound_deliveries(
                        error_message, actor_id, created_at
                 FROM outbound_deliveries
                 {where_sql}
-                ORDER BY created_at DESC, rowid DESC
+                ORDER BY created_at DESC, id DESC
                 LIMIT ?""",
             tuple(params),
         ).fetchall()

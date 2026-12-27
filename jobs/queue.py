@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from config import settings
-from db.control import control_database_path, get_control_session
+from db.control import control_db_exists, get_control_session
 from models.ticket import TicketContext
 from tenants.errors import TenantNotFoundError, TenantStatusError
 from tenants.secrets import redact_secret_value
@@ -245,7 +245,7 @@ def claim_next_job(
     if not cleaned_worker_id:
         raise ValueError("worker_id must not be empty")
 
-    if not control_database_path().exists():
+    if not control_db_exists():
         return None
 
     effective_lease = max(
@@ -306,7 +306,7 @@ def extend_lease(
     When ``expected_attempts`` is supplied, fences the update to that exact
     attempt generation so a stale run cannot extend a reclaimed lease.
     """
-    if not control_database_path().exists():
+    if not control_db_exists():
         return False
 
     effective_lease = max(
@@ -349,7 +349,7 @@ def release_cancelled_job(
     and restores ``attempts`` by 1 (clamped at 0) so shutdown cancellation does not
     consume a retry attempt or wait for lease expiry.
     """
-    if not control_database_path().exists():
+    if not control_db_exists():
         return False
 
     now_str = _format_utc(_utc_now(now))
@@ -380,7 +380,7 @@ def recover_expired_leases(*, now: datetime.datetime | None = None) -> int:
 
     Returns the total number of recovered jobs.
     """
-    if not control_database_path().exists():
+    if not control_db_exists():
         return 0
 
     now_str = _format_utc(_utc_now(now))
@@ -564,7 +564,7 @@ def fail_job(
 
 def get_job(job_id: str) -> JobRecord | None:
     """Fetch a single job by ID."""
-    if not control_database_path().exists():
+    if not control_db_exists():
         return None
     with get_control_session() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
@@ -574,7 +574,7 @@ def get_job(job_id: str) -> JobRecord | None:
 def get_job_by_ticket(tenant_id: str, ticket_id: str) -> JobRecord | None:
     """Fetch a single job by ``(tenant_id, ticket_id)``."""
     validated_tenant_id = validate_tenant_id(tenant_id)
-    if not control_database_path().exists():
+    if not control_db_exists():
         return None
     with get_control_session() as conn:
         row = conn.execute(
@@ -591,7 +591,7 @@ def list_jobs(
     limit: int = 100,
 ) -> list[JobRecord]:
     """List jobs with optional tenant and status filters, ordered oldest first."""
-    if not control_database_path().exists():
+    if not control_db_exists():
         return []
 
     clauses: list[str] = []

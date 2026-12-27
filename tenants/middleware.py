@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import sqlite3
-
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
 from config import settings
+from db.control import DATABASE_OPERATIONAL_ERRORS
 from security.hosts import normalize_host
 from tenants.context import (
     TenantContext,
@@ -90,7 +89,7 @@ class TenantContextMiddleware:
             else:
                 try:
                     tenant = resolve_tenant_for_host(host)
-                except sqlite3.OperationalError:
+                except DATABASE_OPERATIONAL_ERRORS:
                     tenant = None
 
                 if tenant is None or tenant.status not in USABLE_TENANT_STATUSES:
@@ -109,7 +108,7 @@ class TenantContextMiddleware:
                     tenant = resolve_tenant_for_host(host)
                     if tenant is None:
                         tenant = get_tenant_by_slug(settings.DEFAULT_TENANT_SLUG)
-                except sqlite3.OperationalError:
+                except DATABASE_OPERATIONAL_ERRORS:
                     tenant = None
 
                 if tenant is not None and tenant.status not in USABLE_TENANT_STATUSES:

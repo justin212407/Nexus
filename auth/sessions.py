@@ -13,7 +13,7 @@ from datetime import datetime, timedelta, timezone
 from fastapi import Request, Response
 
 from config import settings
-from db.control import control_database_path, get_control_session
+from db.control import control_db_exists, get_control_session
 from tenants.service import USABLE_TENANT_STATUSES
 
 
@@ -125,7 +125,7 @@ def validate_session_token(
     """Validate an opaque session token against the control DB and host tenant."""
     if not raw_token or not expected_tenant_id:
         return None
-    if not control_database_path().exists():
+    if not control_db_exists():
         return None
 
     token_digest = hash_token(raw_token)

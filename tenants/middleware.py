@@ -1,12 +1,19 @@
-"""Pure ASGI middleware that binds tenant context from the request Host header."""
+"""Pure ASGI middleware that binds tenant context from Host or single-host session."""
 
 from __future__ import annotations
 
 from starlette.datastructures import Headers
+from starlette.requests import cookie_parser
 from starlette.responses import JSONResponse
 
+from auth.sessions import hash_token, parse_utc, utc_now
 from config import settings
-from db.control import DATABASE_OPERATIONAL_ERRORS, is_postgres_control_db
+from db.control import (
+    DATABASE_OPERATIONAL_ERRORS,
+    control_db_exists,
+    get_control_session,
+    is_postgres_control_db,
+)
 from security.hosts import normalize_host
 from tenants.context import (
     TenantContext,
@@ -26,14 +33,23 @@ from tenants.service import (
 )
 
 _TENANT_SKIP_PATHS = frozenset({"/health", "/ready", "/internal/caddy/allow"})
+_PATH_WEBHOOK_PREFIX = "/webhook/intercom/"
 
 
 def _is_admin_path(path: str) -> bool:
     return path == "/admin" or path.startswith("/admin/")
 
 
+def _is_path_scoped_webhook(path: str) -> bool:
+    return path.startswith(_PATH_WEBHOOK_PREFIX) and len(path) > len(_PATH_WEBHOOK_PREFIX)
+
+
 def _configured_base_domain() -> str:
     return settings.BASE_DOMAIN.strip().lower().rstrip(".")
+
+
+def _is_single_host_mode(base_domain: str) -> bool:
+    return bool(settings.SINGLE_HOST_MODE and not base_domain)
 
 
 def _configured_admin_host(base_domain: str) -> str:
@@ -45,8 +61,65 @@ def _configured_admin_host(base_domain: str) -> str:
     return f"{admin_sub}.{base_domain}"
 
 
+def _extract_session_cookie(scope) -> str | None:
+    raw_cookie_header = Headers(scope=scope).get("cookie")
+    if not raw_cookie_header:
+        return None
+    cookies = cookie_parser(raw_cookie_header)
+    token = cookies.get(settings.SESSION_COOKIE_NAME)
+    if not token or not token.strip():
+        return None
+    return token.strip()
+
+
+def _resolve_tenant_context_from_session(raw_token: str | None) -> TenantContext | None:
+    """Resolve an active tenant context from a valid, non-revoked session cookie."""
+    if not raw_token or not control_db_exists():
+        return None
+
+    token_digest = hash_token(raw_token)
+    now = utc_now()
+
+    with get_control_session() as conn:
+        row = conn.execute(
+            """SELECT
+                   s.expires_at AS expires_at,
+                   s.revoked_at AS revoked_at,
+                   u.email_verified_at AS email_verified_at,
+                   t.id AS tenant_id,
+                   t.slug AS tenant_slug,
+                   t.status AS tenant_status
+               FROM sessions s
+               JOIN users u ON u.id = s.user_id AND u.tenant_id = s.tenant_id
+               JOIN tenants t ON t.id = s.tenant_id
+               WHERE s.token_hash = ?""",
+            (token_digest,),
+        ).fetchone()
+
+    if row is None:
+        return None
+    if row["revoked_at"] is not None:
+        return None
+    try:
+        if parse_utc(row["expires_at"]) <= now:
+            return None
+    except ValueError:
+        return None
+    if row["email_verified_at"] is None:
+        return None
+    if row["tenant_status"] not in USABLE_TENANT_STATUSES:
+        return None
+
+    return TenantContext(
+        tenant_id=row["tenant_id"],
+        slug=row["tenant_slug"],
+        status=row["tenant_status"],
+        db_path=tenant_db_path(row["tenant_id"]),
+    )
+
+
 class TenantContextMiddleware:
-    """Resolve the active tenant from Host and bind it for the request lifecycle."""
+    """Resolve the active tenant from Host (or session in single-host mode) and bind it."""
 
     def __init__(self, app):
         self.app = app
@@ -68,12 +141,34 @@ class TenantContextMiddleware:
 
         host = normalize_host(Headers(scope=scope).get("host"))
         base_domain = _configured_base_domain()
+        single_host = _is_single_host_mode(base_domain)
         admin_host = _configured_admin_host(base_domain)
         multi_tenant = bool(base_domain or settings.PRODUCTION_MODE)
         is_admin_route = _is_admin_path(path)
 
         tenant = None
-        if multi_tenant:
+        ctx: TenantContext | None = None
+        if single_host:
+            if is_admin_route:
+                scope.setdefault("state", {})["host_kind"] = "admin"
+            elif _is_path_scoped_webhook(path):
+                scope.setdefault("state", {})["host_kind"] = "single_host"
+            else:
+                scope.setdefault("state", {})["host_kind"] = "single_host"
+                raw_token = _extract_session_cookie(scope)
+                if raw_token:
+                    try:
+                        ctx = _resolve_tenant_context_from_session(raw_token)
+                    except DATABASE_OPERATIONAL_ERRORS:
+                        if is_postgres_control_db():
+                            response = JSONResponse(
+                                {"detail": "Database temporarily unavailable"},
+                                status_code=503,
+                            )
+                            await response(scope, receive, send)
+                            return
+                        ctx = None
+        elif multi_tenant:
             if admin_host and host == admin_host:
                 if not is_admin_route:
                     response = JSONResponse({"detail": "Not Found"}, status_code=404)
@@ -133,16 +228,13 @@ class TenantContextMiddleware:
                     await response(scope, receive, send)
                     return
 
-        ctx = (
-            TenantContext(
+        if ctx is None and tenant is not None:
+            ctx = TenantContext(
                 tenant_id=tenant.id,
                 slug=tenant.slug,
                 status=tenant.status,
                 db_path=tenant_db_path(tenant.id),
             )
-            if tenant is not None
-            else None
-        )
         scope.setdefault("state", {})["tenant"] = ctx
         token = set_current_tenant(ctx)
         response_started = False

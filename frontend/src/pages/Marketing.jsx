@@ -34,6 +34,7 @@ const PILLARS = [
 
 export default function Marketing({ tenantConfig, onNavigate }) {
   const baseDomain = tenantConfig?.base_domain || "";
+  const isSingleHost = Boolean(tenantConfig?.single_host_mode);
   const signupEnabled = tenantConfig?.signup_enabled !== false;
   const [workspaceSlug, setWorkspaceSlug] = useState("");
   const [finderError, setFinderError] = useState(null);
@@ -42,6 +43,10 @@ export default function Marketing({ tenantConfig, onNavigate }) {
     event.preventDefault();
     const cleaned = workspaceSlug.trim().toLowerCase();
     if (!cleaned) {
+      if (isSingleHost) {
+        onNavigate("/login");
+        return;
+      }
       setFinderError("Enter your workspace slug to continue.");
       return;
     }
@@ -54,6 +59,8 @@ export default function Marketing({ tenantConfig, onNavigate }) {
     setFinderError(null);
     if (baseDomain) {
       window.location.assign(`https://${cleaned}.${baseDomain}/login`);
+    } else if (isSingleHost) {
+      onNavigate(`/login?slug=${encodeURIComponent(cleaned)}`);
     } else {
       onNavigate("/login");
     }
@@ -78,6 +85,10 @@ export default function Marketing({ tenantConfig, onNavigate }) {
             variant="ghost"
             size="sm"
             onClick={() => {
+              if (isSingleHost) {
+                onNavigate("/login");
+                return;
+              }
               const input = document.getElementById("workspace-slug-finder");
               if (input) {
                 input.focus();

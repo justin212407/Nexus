@@ -23,15 +23,25 @@ from jobs.worker import job_worker
 from models.ticket import TicketContext
 from pipeline.graph import nexus_graph
 from pipeline.state import TenantConfig
-from tenants.context import get_current_tenant, tenant_context
-from tenants.errors import TenantError, TenantNotFoundError, TenantStatusError
+from tenants.context import TenantContext, get_current_tenant, tenant_context
+from tenants.errors import (
+    InvalidTenantSlugError,
+    TenantError,
+    TenantNotFoundError,
+    TenantStatusError,
+)
 from tenants.quotas import (
     TenantQuotaExceededError,
     check_and_record_webhook_quota,
     rollback_quota_events,
 )
 from tenants.secrets import SecretError, get_tenant_secret, redact_secret_value
-from tenants.service import USABLE_TENANT_STATUSES
+from tenants.service import (
+    USABLE_TENANT_STATUSES,
+    get_tenant_by_slug,
+    tenant_db_path,
+)
+from tenants.slugs import validate_slug
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -61,7 +71,11 @@ def _active_run_key(ticket_id: str, tenant_id: str | None = None) -> tuple[str, 
 
 
 def _is_multitenant_mode() -> bool:
-    return bool(settings.PRODUCTION_MODE or settings.BASE_DOMAIN.strip())
+    return bool(
+        settings.PRODUCTION_MODE
+        or settings.BASE_DOMAIN.strip()
+        or settings.SINGLE_HOST_MODE
+    )
 
 
 def demo_bypass_allowed() -> bool:
@@ -71,6 +85,7 @@ def demo_bypass_allowed() -> bool:
         and settings.LOCAL_DEV_BYPASS
         and not settings.BASE_DOMAIN.strip()
         and not settings.PRODUCTION_MODE
+        and not settings.SINGLE_HOST_MODE
     )
 
 
@@ -372,29 +387,24 @@ async def run_pipeline(
         logger.info("Pipeline cleanup completed for ticket %s", ticket.ticket_id)
 
 
-@router.post("/webhook/intercom")
-async def intercom_webhook(request: Request):
-    """Per-tenant Intercom webhook ingress backed by the durable SQLite jobs queue.
-
-    Responsibilities:
-    - Enforce body size limit and active tenant host context
-    - Verify per-tenant Intercom HMAC-SHA256 signature before parsing or enqueueing
-    - Parse and validate TicketContext payload
-    - Deduplicate already-processed tickets and in-flight/queued retries
-    - Enqueue a durable job and wake the in-process worker immediately
-    """
-    body = await request.body()
-    if len(body) > settings.MAX_REQUEST_BYTES:
+async def _process_intercom_webhook(
+    request: Request,
+    active_tenant: TenantContext,
+    *,
+    body: bytes | None = None,
+) -> dict:
+    """Shared Intercom webhook ingress pipeline for a validated tenant context."""
+    raw_body = await request.body() if body is None else body
+    if len(raw_body) > settings.MAX_REQUEST_BYTES:
         raise HTTPException(
             status_code=413,
             detail="Request body too large",
         )
 
-    current_tenant = get_current_tenant()
     if (
-        current_tenant is None
-        or not current_tenant.tenant_id
-        or current_tenant.status not in USABLE_TENANT_STATUSES
+        active_tenant is None
+        or not active_tenant.tenant_id
+        or active_tenant.status not in USABLE_TENANT_STATUSES
     ):
         raise HTTPException(
             status_code=404,
@@ -410,9 +420,9 @@ async def intercom_webhook(request: Request):
                 detail="Invalid signature",
             )
     elif not verify_tenant_webhook_signature(
-        body,
+        raw_body,
         signature,
-        tenant_id=current_tenant.tenant_id,
+        tenant_id=active_tenant.tenant_id,
     ):
         raise HTTPException(
             status_code=401,
@@ -420,7 +430,7 @@ async def intercom_webhook(request: Request):
         )
 
     try:
-        payload = json.loads(body)
+        payload = json.loads(raw_body)
     except json.JSONDecodeError:
         raise HTTPException(
             status_code=400,
@@ -461,52 +471,53 @@ async def intercom_webhook(request: Request):
             detail=f"Missing required field: {e}",
         )
 
-    if db_ops.ticket_exists(ticket.ticket_id):
-        return {
-            "status": "already_processed",
-            "ticket_id": ticket.ticket_id,
-        }
+    with tenant_context(active_tenant):
+        if db_ops.ticket_exists(ticket.ticket_id):
+            return {
+                "status": "already_processed",
+                "ticket_id": ticket.ticket_id,
+            }
 
-    existing_job = get_job_by_ticket(current_tenant.tenant_id, ticket.ticket_id)
-    if existing_job is not None:
-        return {
-            "status": "duplicate_ignored",
-            "ticket_id": ticket.ticket_id,
-            "job_id": existing_job.id,
-        }
+        existing_job = get_job_by_ticket(active_tenant.tenant_id, ticket.ticket_id)
+        if existing_job is not None:
+            return {
+                "status": "duplicate_ignored",
+                "ticket_id": ticket.ticket_id,
+                "job_id": existing_job.id,
+            }
 
-    try:
-        quota_result = check_and_record_webhook_quota(
-            current_tenant.tenant_id,
-            ticket.ticket_id,
-        )
-    except TenantQuotaExceededError as exc:
-        raise HTTPException(
-            status_code=429,
-            detail=exc.detail,
-            headers={"Retry-After": str(exc.retry_after_seconds)},
-        ) from exc
-    except (TenantNotFoundError, TenantStatusError):
-        raise HTTPException(
-            status_code=404,
-            detail="Tenant not found",
-        )
+        try:
+            quota_result = check_and_record_webhook_quota(
+                active_tenant.tenant_id,
+                ticket.ticket_id,
+            )
+        except TenantQuotaExceededError as exc:
+            raise HTTPException(
+                status_code=429,
+                detail=exc.detail,
+                headers={"Retry-After": str(exc.retry_after_seconds)},
+            ) from exc
+        except (TenantNotFoundError, TenantStatusError):
+            raise HTTPException(
+                status_code=404,
+                detail="Tenant not found",
+            )
 
-    try:
-        job, created = enqueue_job(
-            current_tenant.tenant_id,
-            ticket.ticket_id,
-            ticket_to_job_payload(ticket),
-        )
-    except (TenantNotFoundError, TenantStatusError):
-        rollback_quota_events(quota_result.event_ids)
-        raise HTTPException(
-            status_code=404,
-            detail="Tenant not found",
-        )
-    except Exception:
-        rollback_quota_events(quota_result.event_ids)
-        raise
+        try:
+            job, created = enqueue_job(
+                active_tenant.tenant_id,
+                ticket.ticket_id,
+                ticket_to_job_payload(ticket),
+            )
+        except (TenantNotFoundError, TenantStatusError):
+            rollback_quota_events(quota_result.event_ids)
+            raise HTTPException(
+                status_code=404,
+                detail="Tenant not found",
+            )
+        except Exception:
+            rollback_quota_events(quota_result.event_ids)
+            raise
 
     if not created:
         rollback_quota_events(quota_result.event_ids)
@@ -524,3 +535,73 @@ async def intercom_webhook(request: Request):
         "ticket_id": ticket.ticket_id,
         "job_id": job.id,
     }
+
+
+@router.post("/webhook/intercom")
+async def intercom_webhook(request: Request):
+    """Per-tenant Intercom webhook ingress backed by the durable SQLite jobs queue.
+
+    Responsibilities:
+    - Enforce body size limit and active tenant host context
+    - Verify per-tenant Intercom HMAC-SHA256 signature before parsing or enqueueing
+    - Parse and validate TicketContext payload
+    - Deduplicate already-processed tickets and in-flight/queued retries
+    - Enqueue a durable job and wake the in-process worker immediately
+    """
+    body = await request.body()
+    if len(body) > settings.MAX_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Request body too large",
+        )
+
+    current_tenant = get_current_tenant()
+    if (
+        current_tenant is None
+        or not current_tenant.tenant_id
+        or current_tenant.status not in USABLE_TENANT_STATUSES
+    ):
+        raise HTTPException(
+            status_code=404,
+            detail="Tenant not found",
+        )
+
+    return await _process_intercom_webhook(request, current_tenant, body=body)
+
+
+@router.post("/webhook/intercom/{tenant_slug}")
+async def intercom_webhook_for_tenant(tenant_slug: str, request: Request):
+    """Path-scoped Intercom webhook ingress for single-host deployments."""
+    body = await request.body()
+    if len(body) > settings.MAX_REQUEST_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Request body too large",
+        )
+
+    try:
+        validated_slug = validate_slug(tenant_slug.strip())
+    except InvalidTenantSlugError:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    # Preserve strict subdomain isolation if a host-bound tenant is already active.
+    if settings.BASE_DOMAIN.strip():
+        host_tenant = get_current_tenant()
+        if host_tenant is not None and host_tenant.slug != validated_slug:
+            raise HTTPException(status_code=404, detail="Tenant not found")
+
+    tenant = get_tenant_by_slug(validated_slug)
+    if tenant is None or tenant.status == "deleted":
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    if tenant.status == "suspended":
+        raise HTTPException(status_code=403, detail="Tenant suspended")
+    if tenant.status != "active":
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    resolved_ctx = TenantContext(
+        tenant_id=tenant.id,
+        slug=tenant.slug,
+        status=tenant.status,
+        db_path=tenant_db_path(tenant.id),
+    )
+    return await _process_intercom_webhook(request, resolved_ctx, body=body)

@@ -22,11 +22,13 @@ function readQueryToken() {
 
 export default function ResetPassword({ tenantConfig, onNavigate }) {
   const tenant = tenantConfig?.tenant || null;
+  const isSingleHost = Boolean(tenantConfig?.single_host_mode);
   const initialToken = readQueryToken();
   const [mode, setMode] = useState(initialToken ? "confirm" : "request");
 
   // Request mode state
   const [email, setEmail] = useState("");
+  const [tenantSlug, setTenantSlug] = useState("");
   const [requestSubmitting, setRequestSubmitting] = useState(false);
   const [requestSent, setRequestSent] = useState(null);
 
@@ -48,7 +50,10 @@ export default function ResetPassword({ tenantConfig, onNavigate }) {
     }
     setRequestSubmitting(true);
     try {
-      const res = await requestPasswordReset(email.trim());
+      const res = await requestPasswordReset(
+        email.trim(),
+        isSingleHost ? tenantSlug.trim() || undefined : undefined,
+      );
       setRequestSent(
         res.message || "If an account exists, a reset email has been sent.",
       );
@@ -183,6 +188,24 @@ export default function ResetPassword({ tenantConfig, onNavigate }) {
                 onChange={(event) => setEmail(event.target.value)}
               />
             </div>
+            {isSingleHost && !tenant?.slug && (
+              <div className="space-y-1.5">
+                <Label htmlFor="reset-tenant-slug">
+                  Workspace slug (optional)
+                </Label>
+                <Input
+                  id="reset-tenant-slug"
+                  name="tenant_slug"
+                  type="text"
+                  className="font-mono"
+                  placeholder="acme"
+                  value={tenantSlug}
+                  onChange={(event) =>
+                    setTenantSlug(event.target.value.toLowerCase())
+                  }
+                />
+              </div>
+            )}
             <Button
               type="submit"
               size="lg"

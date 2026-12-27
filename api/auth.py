@@ -97,15 +97,19 @@ class VerifyEmailRequest(BaseModel):
 class ResendVerificationRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=320)
     slug: str | None = Field(default=None, max_length=100)
+    tenant_slug: str | None = Field(default=None, max_length=100)
 
 
 class LoginRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=320)
     password: str = Field(..., min_length=1, max_length=256)
+    tenant_slug: str | None = Field(default=None, max_length=63)
 
 
 class PasswordResetRequest(BaseModel):
     email: str = Field(..., min_length=3, max_length=320)
+    tenant_slug: str | None = Field(default=None, max_length=100)
+    slug: str | None = Field(default=None, max_length=100)
 
 
 class PasswordResetConfirmRequest(BaseModel):
@@ -128,8 +132,14 @@ def _validate_email(raw_email: str) -> str:
     return normalized
 
 
+def _is_single_host_mode() -> bool:
+    return bool(settings.SINGLE_HOST_MODE and not settings.BASE_DOMAIN.strip())
+
+
 def _expected_token_tenant_id() -> str | None:
     """Scope token consumption to the host tenant when resolved in multi-tenant mode."""
+    if _is_single_host_mode():
+        return None
     multi_tenant = bool(settings.BASE_DOMAIN.strip() or settings.PRODUCTION_MODE)
     if not multi_tenant:
         return None
@@ -273,6 +283,7 @@ async def signup(payload: SignupRequest, request: Request):
         "display_name": clean_display_name,
         "email": normalized_email,
         "email_sent": email_sent,
+        "workspace_url": base_url,
         "message": message,
     }
 
@@ -357,6 +368,7 @@ async def verify_email(payload: VerifyEmailRequest, request: Request):
         "status": "verified",
         "tenant_id": consumed.tenant_id,
         "slug": tenant_slug,
+        "workspace_url": build_tenant_base_url(tenant_slug, request),
         "message": "Email verified. You can now sign in.",
     }
 
@@ -417,11 +429,29 @@ async def resend_verification(
     )
 
     tenant = None
-    tenant_ctx = get_current_tenant()
-    if tenant_ctx is not None:
-        tenant = get_tenant_by_id(tenant_ctx.tenant_id)
-    elif payload.slug:
-        tenant = get_tenant_by_slug(payload.slug.strip())
+    requested_slug = (payload.tenant_slug or payload.slug or "").strip().lower() or None
+    if _is_single_host_mode():
+        if requested_slug:
+            tenant = get_tenant_by_slug(requested_slug)
+        elif normalized_email:
+            with get_control_session() as conn:
+                matches = conn.execute(
+                    """SELECT t.id AS tenant_id
+                       FROM users u
+                       JOIN tenants t ON t.id = u.tenant_id
+                       WHERE u.email = ?
+                         AND u.email_verified_at IS NULL
+                         AND t.status IN ('pending', 'active')""",
+                    (normalized_email,),
+                ).fetchall()
+            if len(matches) == 1:
+                tenant = get_tenant_by_id(matches[0]["tenant_id"])
+    else:
+        tenant_ctx = get_current_tenant()
+        if tenant_ctx is not None:
+            tenant = get_tenant_by_id(tenant_ctx.tenant_id)
+        elif requested_slug:
+            tenant = get_tenant_by_slug(requested_slug)
 
     if tenant is not None and tenant.status in USABLE_TENANT_STATUSES:
         created_token = None
@@ -466,70 +496,24 @@ async def resend_verification(
     return _GENERIC_RESEND_RESPONSE
 
 
-@router.post("/login")
-async def login(payload: LoginRequest, request: Request):
-    """Authenticate a verified user on their tenant host and issue a host-only session cookie."""
-    tenant_ctx = get_current_tenant()
-    if tenant_ctx is None:
-        raise HTTPException(status_code=404, detail="Tenant not found")
-
-    tenant = get_tenant_by_id(tenant_ctx.tenant_id)
-    if tenant is None or tenant.status == "deleted":
-        raise HTTPException(status_code=404, detail="Tenant not found")
-    if tenant.status == "suspended":
-        raise HTTPException(status_code=403, detail="Tenant suspended")
-
-    client_ip = get_client_ip(request)
-    normalized_email = _normalize_email(payload.email)
-    auth_rate_limiter.enforce_ip_and_email(
-        "login",
-        client_ip=client_ip,
-        email=normalized_email or None,
-    )
-
-    locked, retry_after = auth_rate_limiter.check_login_lockout(
-        tenant.id,
-        normalized_email,
-    )
-    if locked:
-        raise HTTPException(
-            status_code=429,
-            detail="Too many failed login attempts. Please try again later.",
-            headers={"Retry-After": str(retry_after)},
-        )
-
-    with get_control_session() as conn:
-        user_row = conn.execute(
-            """SELECT id, email, password_hash, role, email_verified_at
-               FROM users
-               WHERE tenant_id = ? AND email = ?""",
-            (tenant.id, normalized_email),
-        ).fetchone()
-
-    stored_hash = user_row["password_hash"] if user_row is not None else None
-    password_ok = verify_password(stored_hash, payload.password)
-
-    if (
-        user_row is None
-        or not password_ok
-        or user_row["email_verified_at"] is None
-        or tenant.status != "active"
-    ):
-        auth_rate_limiter.record_login_failure(tenant.id, normalized_email)
-        record_audit_event(
-            action="auth.login_failed",
-            actor_type="anonymous",
-            tenant_id=tenant.id,
-            detail={"reason": "invalid_credentials"},
-            ip_address=client_ip,
-        )
-        raise HTTPException(status_code=401, detail=_GENERIC_LOGIN_ERROR)
-
+def _complete_login_session(
+    *,
+    tenant,
+    user_row,
+    stored_hash: str | None,
+    password: str,
+    client_ip: str,
+    request: Request,
+    clear_single_host_lockout: bool = False,
+) -> JSONResponse:
     upgraded_hash = (
-        hash_password(payload.password) if needs_rehash(stored_hash or "") else None
+        hash_password(password) if needs_rehash(stored_hash or "") else None
     )
 
-    auth_rate_limiter.record_login_success(tenant.id, normalized_email)
+    auth_rate_limiter.record_login_success(tenant.id, user_row["email"])
+    if clear_single_host_lockout:
+        auth_rate_limiter.record_login_success("__single_host__", user_row["email"])
+
     now_str = format_utc(utc_now())
     mfa_challenge = None
     created = None
@@ -608,6 +592,261 @@ async def login(payload: LoginRequest, request: Request):
     return response
 
 
+@router.post("/login")
+async def login(payload: LoginRequest, request: Request):
+    """Authenticate a verified user and issue a host-only session cookie."""
+    client_ip = get_client_ip(request)
+    normalized_email = _normalize_email(payload.email)
+    requested_slug = (payload.tenant_slug or "").strip().lower() or None
+
+    if _is_single_host_mode():
+        auth_rate_limiter.enforce_ip_and_email(
+            "login",
+            client_ip=client_ip,
+            email=normalized_email or None,
+        )
+
+        if requested_slug is not None:
+            tenant = get_tenant_by_slug(requested_slug)
+            if tenant is None or tenant.status == "deleted":
+                verify_password(None, payload.password)
+                auth_rate_limiter.record_login_failure(
+                    "__single_host__", normalized_email
+                )
+                raise HTTPException(status_code=401, detail=_GENERIC_LOGIN_ERROR)
+            if tenant.status == "suspended":
+                raise HTTPException(status_code=403, detail="Tenant suspended")
+
+            locked, retry_after = auth_rate_limiter.check_login_lockout(
+                tenant.id,
+                normalized_email,
+            )
+            if locked:
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many failed login attempts. Please try again later.",
+                    headers={"Retry-After": str(retry_after)},
+                )
+
+            with get_control_session() as conn:
+                user_row = conn.execute(
+                    """SELECT id, email, password_hash, role, email_verified_at
+                       FROM users
+                       WHERE tenant_id = ? AND email = ?""",
+                    (tenant.id, normalized_email),
+                ).fetchone()
+
+            stored_hash = user_row["password_hash"] if user_row is not None else None
+            password_ok = verify_password(stored_hash, payload.password)
+            if (
+                user_row is None
+                or not password_ok
+                or user_row["email_verified_at"] is None
+                or tenant.status != "active"
+            ):
+                auth_rate_limiter.record_login_failure(tenant.id, normalized_email)
+                record_audit_event(
+                    action="auth.login_failed",
+                    actor_type="anonymous",
+                    tenant_id=tenant.id,
+                    detail={"reason": "invalid_credentials"},
+                    ip_address=client_ip,
+                )
+                raise HTTPException(status_code=401, detail=_GENERIC_LOGIN_ERROR)
+
+            return _complete_login_session(
+                tenant=tenant,
+                user_row=user_row,
+                stored_hash=stored_hash,
+                password=payload.password,
+                client_ip=client_ip,
+                request=request,
+                clear_single_host_lockout=True,
+            )
+
+        # Single-host login without explicit tenant_slug: resolve by email + verified password.
+        global_locked, global_retry_after = auth_rate_limiter.check_login_lockout(
+            "__single_host__",
+            normalized_email,
+        )
+        if global_locked:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Please try again later.",
+                headers={"Retry-After": str(global_retry_after)},
+            )
+
+        with get_control_session() as conn:
+            candidates = conn.execute(
+                """SELECT
+                       u.id AS id,
+                       u.email AS email,
+                       u.password_hash AS password_hash,
+                       u.role AS role,
+                       u.email_verified_at AS email_verified_at,
+                       t.id AS tenant_id,
+                       t.slug AS tenant_slug,
+                       t.status AS tenant_status
+                   FROM users u
+                   JOIN tenants t ON t.id = u.tenant_id
+                   WHERE u.email = ? AND t.status != 'deleted'
+                   ORDER BY t.created_at ASC, t.id ASC""",
+                (normalized_email,),
+            ).fetchall()
+
+        if not candidates:
+            verify_password(None, payload.password)
+            auth_rate_limiter.record_login_failure("__single_host__", normalized_email)
+            record_audit_event(
+                action="auth.login_failed",
+                actor_type="anonymous",
+                detail={"reason": "invalid_credentials"},
+                ip_address=client_ip,
+            )
+            raise HTTPException(status_code=401, detail=_GENERIC_LOGIN_ERROR)
+
+        matched_active = []
+        matched_suspended = False
+        for candidate in candidates:
+            if verify_password(candidate["password_hash"], payload.password):
+                if (
+                    candidate["email_verified_at"] is not None
+                    and candidate["tenant_status"] == "active"
+                ):
+                    matched_active.append(candidate)
+                elif candidate["tenant_status"] == "suspended":
+                    matched_suspended = True
+
+        if len(matched_active) == 0:
+            if matched_suspended:
+                raise HTTPException(status_code=403, detail="Tenant suspended")
+            auth_rate_limiter.record_login_failure("__single_host__", normalized_email)
+            if len(candidates) == 1:
+                auth_rate_limiter.record_login_failure(
+                    candidates[0]["tenant_id"],
+                    normalized_email,
+                )
+            record_audit_event(
+                action="auth.login_failed",
+                actor_type="anonymous",
+                tenant_id=(
+                    candidates[0]["tenant_id"] if len(candidates) == 1 else None
+                ),
+                detail={"reason": "invalid_credentials"},
+                ip_address=client_ip,
+            )
+            raise HTTPException(status_code=401, detail=_GENERIC_LOGIN_ERROR)
+
+        if len(matched_active) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Multiple workspaces found for this email; please provide your workspace slug",
+            )
+
+        selected = matched_active[0]
+        locked, retry_after = auth_rate_limiter.check_login_lockout(
+            selected["tenant_id"],
+            normalized_email,
+        )
+        if locked:
+            raise HTTPException(
+                status_code=429,
+                detail="Too many failed login attempts. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+
+        tenant = get_tenant_by_id(selected["tenant_id"])
+        if tenant is None or tenant.status == "deleted":
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        if tenant.status == "suspended":
+            raise HTTPException(status_code=403, detail="Tenant suspended")
+
+        return _complete_login_session(
+            tenant=tenant,
+            user_row=selected,
+            stored_hash=selected["password_hash"],
+            password=payload.password,
+            client_ip=client_ip,
+            request=request,
+            clear_single_host_lockout=True,
+        )
+
+    tenant_ctx = get_current_tenant()
+    if tenant_ctx is None:
+        raise HTTPException(status_code=404, detail="Tenant not found")
+
+    tenant = get_tenant_by_id(tenant_ctx.tenant_id)
+    if tenant is None or tenant.status == "deleted":
+        raise HTTPException(status_code=404, detail="Tenant not found")
+    if tenant.status == "suspended":
+        raise HTTPException(status_code=403, detail="Tenant suspended")
+
+    auth_rate_limiter.enforce_ip_and_email(
+        "login",
+        client_ip=client_ip,
+        email=normalized_email or None,
+    )
+
+    locked, retry_after = auth_rate_limiter.check_login_lockout(
+        tenant.id,
+        normalized_email,
+    )
+    if locked:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many failed login attempts. Please try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    if requested_slug is not None and requested_slug != tenant.slug:
+        verify_password(None, payload.password)
+        auth_rate_limiter.record_login_failure(tenant.id, normalized_email)
+        record_audit_event(
+            action="auth.login_failed",
+            actor_type="anonymous",
+            tenant_id=tenant.id,
+            detail={"reason": "invalid_credentials"},
+            ip_address=client_ip,
+        )
+        raise HTTPException(status_code=401, detail=_GENERIC_LOGIN_ERROR)
+
+    with get_control_session() as conn:
+        user_row = conn.execute(
+            """SELECT id, email, password_hash, role, email_verified_at
+               FROM users
+               WHERE tenant_id = ? AND email = ?""",
+            (tenant.id, normalized_email),
+        ).fetchone()
+
+    stored_hash = user_row["password_hash"] if user_row is not None else None
+    password_ok = verify_password(stored_hash, payload.password)
+
+    if (
+        user_row is None
+        or not password_ok
+        or user_row["email_verified_at"] is None
+        or tenant.status != "active"
+    ):
+        auth_rate_limiter.record_login_failure(tenant.id, normalized_email)
+        record_audit_event(
+            action="auth.login_failed",
+            actor_type="anonymous",
+            tenant_id=tenant.id,
+            detail={"reason": "invalid_credentials"},
+            ip_address=client_ip,
+        )
+        raise HTTPException(status_code=401, detail=_GENERIC_LOGIN_ERROR)
+
+    return _complete_login_session(
+        tenant=tenant,
+        user_row=user_row,
+        stored_hash=stored_hash,
+        password=payload.password,
+        client_ip=client_ip,
+        request=request,
+    )
+
+
 @router.post("/logout")
 async def logout(
     request: Request,
@@ -661,46 +900,66 @@ async def password_reset_request(
         email=normalized_email or None,
     )
 
-    tenant_ctx = get_current_tenant()
-    if tenant_ctx is not None:
-        tenant = get_tenant_by_id(tenant_ctx.tenant_id)
-        if tenant is not None and tenant.status == "active":
-            created_token = None
+    tenant = None
+    requested_slug = (payload.tenant_slug or payload.slug or "").strip().lower() or None
+    if _is_single_host_mode():
+        if requested_slug:
+            tenant = get_tenant_by_slug(requested_slug)
+        elif normalized_email:
             with get_control_session() as conn:
-                user_row = conn.execute(
-                    """SELECT id
-                       FROM users
-                       WHERE tenant_id = ? AND email = ? AND email_verified_at IS NOT NULL""",
-                    (tenant.id, normalized_email),
-                ).fetchone()
-                if user_row is not None:
-                    created_token = create_email_token(
-                        tenant.id,
-                        user_row["id"],
-                        PURPOSE_PASSWORD_RESET,
-                        conn=conn,
-                    )
-                    record_audit_event(
-                        action="auth.password_reset_requested",
-                        actor_type="user",
-                        actor_id=user_row["id"],
-                        tenant_id=tenant.id,
-                        target_type="user",
-                        target_id=user_row["id"],
-                        ip_address=client_ip,
-                        conn=conn,
-                    )
+                matches = conn.execute(
+                    """SELECT t.id AS tenant_id
+                       FROM users u
+                       JOIN tenants t ON t.id = u.tenant_id
+                       WHERE u.email = ?
+                         AND u.email_verified_at IS NOT NULL
+                         AND t.status = 'active'""",
+                    (normalized_email,),
+                ).fetchall()
+            if len(matches) == 1:
+                tenant = get_tenant_by_id(matches[0]["tenant_id"])
+    else:
+        tenant_ctx = get_current_tenant()
+        if tenant_ctx is not None:
+            tenant = get_tenant_by_id(tenant_ctx.tenant_id)
 
-            if created_token is not None:
-                base_url = build_tenant_base_url(tenant.slug, request)
-                background_tasks.add_task(
-                    _deliver_password_reset_email_safe,
-                    tenant_id=tenant.id,
-                    to_email=normalized_email,
-                    tenant_slug=tenant.slug,
-                    raw_token=created_token.raw_token,
-                    base_url=base_url,
+    if tenant is not None and tenant.status == "active":
+        created_token = None
+        with get_control_session() as conn:
+            user_row = conn.execute(
+                """SELECT id
+                   FROM users
+                   WHERE tenant_id = ? AND email = ? AND email_verified_at IS NOT NULL""",
+                (tenant.id, normalized_email),
+            ).fetchone()
+            if user_row is not None:
+                created_token = create_email_token(
+                    tenant.id,
+                    user_row["id"],
+                    PURPOSE_PASSWORD_RESET,
+                    conn=conn,
                 )
+                record_audit_event(
+                    action="auth.password_reset_requested",
+                    actor_type="user",
+                    actor_id=user_row["id"],
+                    tenant_id=tenant.id,
+                    target_type="user",
+                    target_id=user_row["id"],
+                    ip_address=client_ip,
+                    conn=conn,
+                )
+
+        if created_token is not None:
+            base_url = build_tenant_base_url(tenant.slug, request)
+            background_tasks.add_task(
+                _deliver_password_reset_email_safe,
+                tenant_id=tenant.id,
+                to_email=normalized_email,
+                tenant_slug=tenant.slug,
+                raw_token=created_token.raw_token,
+                base_url=base_url,
+            )
 
     return _GENERIC_RESET_RESPONSE
 

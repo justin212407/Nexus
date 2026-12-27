@@ -14,7 +14,11 @@ router = APIRouter()
 
 def dashboard_auth_required() -> bool:
     """Return True when dashboard endpoints must require an authenticated session."""
-    return bool(settings.PRODUCTION_MODE or settings.BASE_DOMAIN.strip())
+    return bool(
+        settings.PRODUCTION_MODE
+        or settings.BASE_DOMAIN.strip()
+        or settings.SINGLE_HOST_MODE
+    )
 
 
 def require_dashboard_session(request: Request) -> AuthenticatedSession | None:

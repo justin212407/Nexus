@@ -1,10 +1,20 @@
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import { Lock, TriangleAlert } from "lucide-react";
 import { AuthShell } from "@/components/PageShell";
 import { loginUser } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+
+function readQuerySlug() {
+  try {
+    return (new URLSearchParams(window.location.search).get("slug") || "")
+      .trim()
+      .toLowerCase();
+  } catch {
+    return "";
+  }
+}
 
 export default function Login({
   tenantConfig,
@@ -13,10 +23,18 @@ export default function Login({
   notice = null,
 }) {
   const tenant = tenantConfig?.tenant || null;
+  const isSingleHost = Boolean(tenantConfig?.single_host_mode);
+  const signupEnabled = tenantConfig?.signup_enabled !== false;
+
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
+  const [tenantSlug, setTenantSlug] = useState(() =>
+    isSingleHost ? readQuerySlug() : "",
+  );
+  const [slugRequired, setSlugRequired] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
+  const slugInputRef = useRef(null);
 
   const handleSubmit = async (event) => {
     event.preventDefault();
@@ -32,11 +50,22 @@ export default function Login({
       const result = await loginUser({
         email: email.trim(),
         password,
+        tenant_slug: isSingleHost ? tenantSlug.trim() || undefined : undefined,
       });
       setPassword("");
+      setSlugRequired(false);
       onLoginSuccess?.(result);
     } catch (err) {
-      setError(err.message || "Invalid email or password");
+      if (isSingleHost && err.status === 409) {
+        setSlugRequired(true);
+        setError(
+          err.message ||
+            "Multiple workspaces found for this email; please provide your workspace slug.",
+        );
+        setTimeout(() => slugInputRef.current?.focus(), 0);
+      } else {
+        setError(err.message || "Invalid email or password");
+      }
     } finally {
       setSubmitting(false);
     }
@@ -51,6 +80,13 @@ export default function Login({
       title={title}
       subtitle="Enter your workspace credentials to access the escalation queue."
       tenant={tenant}
+      topRight={
+        isSingleHost ? (
+          <Button variant="ghost" size="sm" onClick={() => onNavigate("/")}>
+            Home
+          </Button>
+        ) : null
+      }
       footer={
         <div className="flex flex-wrap items-center justify-center gap-x-4 gap-y-1">
           <button
@@ -67,6 +103,15 @@ export default function Login({
           >
             Verify email
           </button>
+          {isSingleHost && signupEnabled && (
+            <button
+              type="button"
+              onClick={() => onNavigate("/signup")}
+              className="hover:text-foreground"
+            >
+              Create workspace
+            </button>
+          )}
         </div>
       }
     >
@@ -126,6 +171,40 @@ export default function Login({
             onChange={(event) => setPassword(event.target.value)}
           />
         </div>
+
+        {isSingleHost && (
+          <div className="space-y-1.5">
+            <Label htmlFor="login-tenant-slug">
+              {slugRequired ? "Workspace slug" : "Workspace slug (optional)"}
+            </Label>
+            <Input
+              ref={slugInputRef}
+              id="login-tenant-slug"
+              name="tenant_slug"
+              type="text"
+              autoComplete="organization"
+              placeholder="acme"
+              aria-invalid={slugRequired && !tenantSlug.trim()}
+              className={
+                slugRequired
+                  ? "border-primary font-mono ring-2 ring-primary/25"
+                  : "font-mono"
+              }
+              value={tenantSlug}
+              onChange={(event) => {
+                setTenantSlug(event.target.value.toLowerCase());
+                if (slugRequired && event.target.value.trim()) {
+                  setSlugRequired(false);
+                }
+              }}
+            />
+            <p className="text-xs text-muted-foreground">
+              {slugRequired
+                ? "Your email matches multiple workspaces. Enter your workspace slug to continue."
+                : "Needed only if your email belongs to more than one workspace."}
+            </p>
+          </div>
+        )}
 
         <Button
           type="submit"

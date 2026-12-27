@@ -109,8 +109,14 @@ export default function Settings({
     providersByName[item.provider] = item;
   }
 
-  const webhookUrl =
-    typeof window !== "undefined"
+  const tenantSlug =
+    tenantConfig?.tenant?.slug || statusData?.tenant_slug || user?.tenant_slug || "";
+  const webhookUrl = tenantConfig?.single_host_mode
+    ? tenantConfig?.tenant?.webhook_url ||
+      (typeof window !== "undefined"
+        ? `${window.location.protocol}//${window.location.host}/webhook/intercom/${tenantSlug}`
+        : `/webhook/intercom/${tenantSlug}`)
+    : typeof window !== "undefined"
       ? `${window.location.protocol}//${window.location.host}/webhook/intercom`
       : "/webhook/intercom";
 

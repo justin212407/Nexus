@@ -89,6 +89,7 @@ const SCENARIOS = [
 
 const FALLBACK_TENANT_CONFIG = {
   host_role: "local",
+  single_host_mode: false,
   multi_tenant: false,
   production_mode: false,
   demo_mode: true,
@@ -160,7 +161,7 @@ export default function App() {
       const currentPath = readPathname();
       const isAdminRoute =
         cfg.host_role === "admin" ||
-        (!cfg.multi_tenant &&
+        ((cfg.single_host_mode || !cfg.multi_tenant) &&
           (currentPath === "/admin" || currentPath.startsWith("/admin/")));
 
       if (isAdminRoute) {
@@ -170,7 +171,11 @@ export default function App() {
         } catch {
           if (active) setAdminUser(null);
         }
-      } else if (cfg.host_role === "tenant" || cfg.host_role === "local") {
+      } else if (
+        cfg.single_host_mode ||
+        cfg.host_role === "tenant" ||
+        cfg.host_role === "local"
+      ) {
         try {
           const me = await fetchAuthMe();
           if (active) setUser(me);
@@ -188,9 +193,11 @@ export default function App() {
     };
   }, []);
 
+  const isSingleHost = Boolean(tenantConfig?.single_host_mode);
+
   const isLocalAdminPath =
     tenantConfig &&
-    !tenantConfig.multi_tenant &&
+    (isSingleHost || !tenantConfig.multi_tenant) &&
     (pathname === "/admin" || pathname.startsWith("/admin/"));
 
   const effectiveHostRole =
@@ -198,7 +205,7 @@ export default function App() {
       ? "admin"
       : tenantConfig?.host_role || "local";
 
-  // Refresh admin session when navigating into /admin in local mode.
+  // Refresh admin session when navigating into /admin in local or single-host mode.
   useEffect(() => {
     if (!bootstrapping && isLocalAdminPath && !adminUser) {
       fetchAdminMe()
@@ -220,7 +227,14 @@ export default function App() {
       }
 
       setUser(null);
-      if (effectiveHostRole === "tenant" || tenantConfig?.multi_tenant) {
+      if (isSingleHost) {
+        refreshTenantConfig();
+      }
+      if (
+        isSingleHost ||
+        effectiveHostRole === "tenant" ||
+        tenantConfig?.multi_tenant
+      ) {
         const current = readPathname();
         if (!isAuthPublicPath(current) && !isLegalPublicPath(current)) {
           setAuthNotice("Your session expired. Please sign in again.");
@@ -229,43 +243,57 @@ export default function App() {
       }
     });
     return () => setUnauthorizedHandler(null);
-  }, [effectiveHostRole, tenantConfig?.multi_tenant, navigatePath]);
+  }, [
+    effectiveHostRole,
+    isSingleHost,
+    tenantConfig?.multi_tenant,
+    navigatePath,
+    refreshTenantConfig,
+  ]);
 
   // Redirect unauthenticated users on protected tenant routes to /login once.
   useEffect(() => {
+    if (bootstrapping || user) return;
+    if (isSingleHost) {
+      if (pathname === "/onboarding" || pathname === "/settings") {
+        navigatePath("/login", { replace: true });
+      }
+      return;
+    }
     if (
-      !bootstrapping &&
       effectiveHostRole === "tenant" &&
-      !user &&
       !isAuthPublicPath(pathname) &&
       !isLegalPublicPath(pathname)
     ) {
       navigatePath("/login", { replace: true });
     }
-  }, [bootstrapping, effectiveHostRole, user, pathname, navigatePath]);
+  }, [bootstrapping, effectiveHostRole, isSingleHost, user, pathname, navigatePath]);
 
   // Redirect already authenticated tenant user away from /login.
   useEffect(() => {
     if (
       !bootstrapping &&
-      effectiveHostRole === "tenant" &&
+      (isSingleHost || effectiveHostRole === "tenant") &&
       user &&
       pathname === "/login"
     ) {
       navigatePath("/", { replace: true });
     }
-  }, [bootstrapping, effectiveHostRole, user, pathname, navigatePath]);
+  }, [bootstrapping, effectiveHostRole, isSingleHost, user, pathname, navigatePath]);
 
   const handleLoginSuccess = useCallback(
-    (result) => {
+    async (result) => {
       if (result?.csrf_token) {
         setCsrfToken(result.csrf_token);
       }
       setUser(result?.user || result || null);
       setAuthNotice(null);
+      if (tenantConfig?.single_host_mode) {
+        await refreshTenantConfig();
+      }
       navigatePath("/");
     },
-    [navigatePath],
+    [navigatePath, refreshTenantConfig, tenantConfig?.single_host_mode],
   );
 
   const handleLogout = useCallback(async () => {
@@ -275,9 +303,12 @@ export default function App() {
       clearAuthState();
     }
     setUser(null);
+    if (tenantConfig?.single_host_mode) {
+      await refreshTenantConfig();
+    }
     setAuthNotice("You have signed out.");
     navigatePath("/login");
-  }, [navigatePath]);
+  }, [navigatePath, refreshTenantConfig, tenantConfig?.single_host_mode]);
 
   const handleAdminLoginSuccess = useCallback(
     (result) => {
@@ -325,7 +356,7 @@ export default function App() {
     );
   }
 
-  // Public legal, security, and pilot status routes (accessible on apex, tenant, and local hosts)
+  // Public legal, security, and pilot status routes (accessible on apex, tenant, single-host, and local hosts)
   if (isLegalPublicPath(pathname)) {
     return (
       <Legal
@@ -335,6 +366,85 @@ export default function App() {
         onNavigate={navigatePath}
       />
     );
+  }
+
+  // 1b. Single-Host Multi-Tenant Mode (public marketing/auth + session-bound workspace on one origin)
+  if (isSingleHost) {
+    if (pathname === "/signup") {
+      return <Signup tenantConfig={tenantConfig} onNavigate={navigatePath} />;
+    }
+    if (pathname === "/verify-email") {
+      return (
+        <VerifyEmail tenantConfig={tenantConfig} onNavigate={navigatePath} />
+      );
+    }
+    if (pathname === "/reset-password") {
+      return (
+        <ResetPassword tenantConfig={tenantConfig} onNavigate={navigatePath} />
+      );
+    }
+    if (pathname === "/login") {
+      return (
+        <Login
+          tenantConfig={tenantConfig}
+          onLoginSuccess={handleLoginSuccess}
+          onNavigate={navigatePath}
+          notice={authNotice}
+        />
+      );
+    }
+    if (pathname === "/onboarding") {
+      if (!user) {
+        return (
+          <Login
+            tenantConfig={tenantConfig}
+            onLoginSuccess={handleLoginSuccess}
+            onNavigate={navigatePath}
+            notice={authNotice}
+          />
+        );
+      }
+      return (
+        <Onboarding
+          tenantConfig={tenantConfig}
+          user={user}
+          onNavigate={navigatePath}
+          onLogout={handleLogout}
+        />
+      );
+    }
+    if (pathname === "/settings") {
+      if (!user) {
+        return (
+          <Login
+            tenantConfig={tenantConfig}
+            onLoginSuccess={handleLoginSuccess}
+            onNavigate={navigatePath}
+            notice={authNotice}
+          />
+        );
+      }
+      return (
+        <Settings
+          tenantConfig={tenantConfig}
+          user={user}
+          onNavigate={navigatePath}
+          onLogout={handleLogout}
+          onConfigRefresh={refreshTenantConfig}
+        />
+      );
+    }
+    if (user) {
+      return (
+        <DashboardWorkspace
+          tenantConfig={tenantConfig}
+          user={user}
+          onNavigatePath={navigatePath}
+          onLogout={handleLogout}
+        />
+      );
+    }
+    return <Marketing tenantConfig={tenantConfig} onNavigate={navigatePath} />;
   }
 
   // 2. Apex Host (Marketing, Signup, Verify Email, Reset Password)

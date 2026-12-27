@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     # -- Production / deployment --
     # Base domain for tenant subdomains, for example example.com.
     BASE_DOMAIN: str = ""
+    # Single-host multi-tenant mode for free *.vercel.app / single-hostname
+    # deployments without wildcard DNS (when BASE_DOMAIN is empty).
+    SINGLE_HOST_MODE: bool = False
     # Comma-separated hostnames. Wildcards such as *.example.com are supported.
     ALLOWED_HOSTS: str = "localhost,127.0.0.1,testserver"
     # Production mode disables API docs, forces HSTS, and enables safe defaults.

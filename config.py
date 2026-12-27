@@ -43,6 +43,9 @@ class Settings(BaseSettings):
     DEFAULT_TENANT_SLUG: str = "default"
 
     # -- Tenant secrets --
+    # Optional 32-byte encryption master key (64-char hex or base64) via env var
+    # for stateless PaaS hosts (e.g. Render/Fly) without mounted secret files.
+    NEXUS_MASTER_KEY: str = ""
     NEXUS_MASTER_KEY_FILE: str = "/etc/nexus/secrets/master.key"
     ENFORCE_KEY_FILE_PERMISSIONS: bool = False
 
@@ -86,6 +89,9 @@ class Settings(BaseSettings):
     LOGIN_LOCKOUT_THRESHOLD: int = 5
     LOGIN_LOCKOUT_MINUTES: int = 15
     APP_PUBLIC_SCHEME: str = "https"
+    # Optional canonical public base URL (e.g. https://nexus.vercel.app) used for
+    # email links and OIDC callbacks when BASE_DOMAIN is not configured.
+    APP_PUBLIC_URL: str = ""
 
     # -- MFA (TOTP) & OIDC SSO --
     OIDC_ENABLED: bool = False

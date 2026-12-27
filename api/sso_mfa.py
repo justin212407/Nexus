@@ -12,7 +12,12 @@ from pydantic import BaseModel, Field
 
 from auth.audit import record_audit_event
 from auth.dependencies import AuthenticatedSession, require_csrf, require_session
-from auth.email import build_tenant_base_url
+from auth.email import (
+    build_tenant_base_url,
+    extract_forwarded_host,
+    extract_forwarded_proto,
+    validate_public_base_url,
+)
 from auth.oidc import (
     OIDC_FLOW_COOKIE_NAME,
     OidcError,
@@ -48,6 +53,7 @@ from auth.totp import (
 )
 from config import settings
 from db.control import get_control_session
+from security.hosts import is_host_allowed, normalize_host
 from tenants.context import get_current_tenant
 from tenants.secrets import SecretDecryptionError, SecretMasterKeyError
 from tenants.service import TenantRecord, get_tenant_by_id
@@ -89,18 +95,28 @@ def _require_active_tenant() -> TenantRecord:
 
 
 def _build_oidc_callback_uri(request: Request, tenant_slug: str, provider: str) -> str:
+    base_domain = settings.BASE_DOMAIN.strip().lower().rstrip(".")
+    if not base_domain and settings.APP_PUBLIC_URL and settings.APP_PUBLIC_URL.strip():
+        public_base = validate_public_base_url(settings.APP_PUBLIC_URL)
+        return f"{public_base}/auth/oidc/{provider}/callback"
+
+    if settings.TRUST_PROXY_HEADERS:
+        forwarded_host = extract_forwarded_host(request)
+        if forwarded_host and is_host_allowed(normalize_host(forwarded_host)):
+            if settings.PRODUCTION_MODE:
+                scheme = "https"
+            else:
+                scheme = extract_forwarded_proto(request) or (
+                    request.url.scheme.lower() if request.url.scheme else "https"
+                )
+            return f"{scheme}://{forwarded_host}/auth/oidc/{provider}/callback"
+
     host = (request.headers.get("host") or "").strip()
     if host:
         if settings.PRODUCTION_MODE:
             scheme = "https"
         elif settings.TRUST_PROXY_HEADERS:
-            forwarded_proto = (
-                request.headers.get("x-forwarded-proto", "")
-                .split(",", 1)[0]
-                .strip()
-                .lower()
-            )
-            scheme = forwarded_proto if forwarded_proto in ("http", "https") else (
+            scheme = extract_forwarded_proto(request) or (
                 request.url.scheme.lower() if request.url.scheme else "https"
             )
         else:

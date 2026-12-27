@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import logging
+import re
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 import httpx
 from fastapi import Request
@@ -52,6 +54,145 @@ def clear_outbox() -> None:
     _outbox.clear()
 
 
+_LOCAL_HTTP_HOSTS: frozenset[str] = frozenset({"localhost", "127.0.0.1", "testserver"})
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+_WHITESPACE_RE = re.compile(r"\s")
+_HOSTNAME_RE = re.compile(
+    r"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z"
+)
+
+
+def _is_valid_hostname(hostname: str) -> bool:
+    if not hostname or len(hostname) > 253:
+        return False
+    if _HOSTNAME_RE.fullmatch(hostname):
+        return True
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    return True
+
+
+def _format_netloc(hostname: str, port: int | None) -> str:
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
+    if port is not None:
+        return f"{host_part}:{port}"
+    return host_part
+
+
+def validate_public_base_url(raw_url: str) -> str:
+    """Validate and normalize a configured public base URL.
+
+    Requires ``https://`` (or ``http://`` only outside ``PRODUCTION_MODE`` for
+    localhost/127.0.0.1/testserver), strips trailing slashes, and rejects
+    embedded credentials, query strings, fragments, whitespace, and control
+    characters.
+    """
+    if not isinstance(raw_url, str):
+        raise ValueError("APP_PUBLIC_URL must be a string")
+    if _CONTROL_CHAR_RE.search(raw_url):
+        raise ValueError("APP_PUBLIC_URL must not contain control characters or newlines")
+
+    cleaned = raw_url.strip()
+    if not cleaned:
+        raise ValueError("APP_PUBLIC_URL must not be empty")
+    if _WHITESPACE_RE.search(cleaned):
+        raise ValueError("APP_PUBLIC_URL must not contain whitespace")
+    if any(ch in cleaned for ch in ("?", "#", ";", "\\")):
+        raise ValueError("APP_PUBLIC_URL must not include query strings, fragments, or backslashes")
+
+    try:
+        parsed = urlparse(cleaned)
+    except ValueError as exc:
+        raise ValueError("APP_PUBLIC_URL is not a valid URL") from exc
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http"):
+        raise ValueError("APP_PUBLIC_URL must use https://")
+
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        raise ValueError("APP_PUBLIC_URL must not contain embedded credentials")
+    if parsed.query or parsed.fragment or parsed.params:
+        raise ValueError("APP_PUBLIC_URL must not include query strings or fragments")
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not _is_valid_hostname(hostname):
+        raise ValueError("APP_PUBLIC_URL must include a valid hostname")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("APP_PUBLIC_URL contains an invalid port") from exc
+    if port is not None and port <= 0:
+        raise ValueError("APP_PUBLIC_URL contains an invalid port")
+
+    if scheme == "http" and (settings.PRODUCTION_MODE or hostname not in _LOCAL_HTTP_HOSTS):
+        raise ValueError(
+            "APP_PUBLIC_URL must use https:// (http:// is allowed only for localhost outside production)"
+        )
+
+    normalized_path = (parsed.path or "").rstrip("/")
+    return f"{scheme}://{_format_netloc(hostname, port)}{normalized_path}"
+
+
+def extract_forwarded_host(request: Request) -> str | None:
+    """Return the first validated ``X-Forwarded-Host`` value, or ``None`` if absent/invalid."""
+    raw_header = request.headers.get("x-forwarded-host")
+    if not raw_header or not isinstance(raw_header, str):
+        return None
+    if _CONTROL_CHAR_RE.search(raw_header):
+        return None
+
+    candidate = raw_header.split(",", 1)[0].strip()
+    if not candidate or _WHITESPACE_RE.search(candidate):
+        return None
+    if any(ch in candidate for ch in ("/", "\\", "@", "?", "#", ";")):
+        return None
+
+    try:
+        parsed = urlparse(f"http://{candidate}")
+    except ValueError:
+        return None
+
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.params
+        or parsed.query
+        or parsed.fragment
+    ):
+        return None
+
+    hostname = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not _is_valid_hostname(hostname):
+        return None
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and port <= 0:
+        return None
+
+    return _format_netloc(hostname, port)
+
+
+def extract_forwarded_proto(request: Request) -> str | None:
+    """Return the first validated ``X-Forwarded-Proto`` value (``http`` or ``https``)."""
+    raw_header = request.headers.get("x-forwarded-proto")
+    if not raw_header or not isinstance(raw_header, str):
+        return None
+    if _CONTROL_CHAR_RE.search(raw_header):
+        return None
+
+    candidate = raw_header.split(",", 1)[0].strip().lower()
+    if candidate in ("http", "https"):
+        return candidate
+    return None
+
+
 def build_tenant_base_url(tenant_slug: str, request: Request | None = None) -> str:
     """Build the public base URL for a tenant's workspace."""
     base_domain = settings.BASE_DOMAIN.strip().lower().rstrip(".")
@@ -62,9 +203,23 @@ def build_tenant_base_url(tenant_slug: str, request: Request | None = None) -> s
     if base_domain:
         return f"{scheme}://{tenant_slug}.{base_domain}"
 
+    if settings.APP_PUBLIC_URL and settings.APP_PUBLIC_URL.strip():
+        return validate_public_base_url(settings.APP_PUBLIC_URL)
+
     if request is not None:
-        host = request.headers.get("host", "localhost").strip()
-        req_scheme = request.url.scheme.lower() if request.url.scheme else "http"
+        if settings.PRODUCTION_MODE:
+            req_scheme = "https"
+        elif settings.TRUST_PROXY_HEADERS:
+            req_scheme = extract_forwarded_proto(request) or (
+                request.url.scheme.lower() if request.url.scheme else "http"
+            )
+        else:
+            req_scheme = request.url.scheme.lower() if request.url.scheme else "http"
+
+        forwarded_host = (
+            extract_forwarded_host(request) if settings.TRUST_PROXY_HEADERS else None
+        )
+        host = forwarded_host or request.headers.get("host", "localhost").strip()
         return f"{req_scheme}://{host}"
 
     return f"{scheme}://localhost"

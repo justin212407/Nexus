@@ -166,6 +166,38 @@ def validate_secret_provider(provider: str) -> str:
     return normalized
 
 
+def _parse_master_key_text(text: str) -> bytes:
+    """Parse 64-char hex, standard base64, or urlsafe-base64 32-byte key material."""
+    cleaned = text.strip()
+    if not cleaned:
+        raise SecretMasterKeyError("Master key is empty")
+
+    if _HEX_KEY_PATTERN.fullmatch(cleaned):
+        decoded = bytes.fromhex(cleaned)
+        if len(decoded) == _AES_KEY_BYTES:
+            return decoded
+
+    try:
+        decoded = base64.b64decode(cleaned, validate=True)
+        if len(decoded) == _AES_KEY_BYTES:
+            return decoded
+    except (binascii.Error, ValueError):
+        pass
+
+    if _URLSAFE_B64_PATTERN.fullmatch(cleaned):
+        padded = cleaned + ("=" * (-len(cleaned) % 4))
+        try:
+            decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
+            if len(decoded) == _AES_KEY_BYTES:
+                return decoded
+        except (binascii.Error, ValueError):
+            pass
+
+    raise SecretMasterKeyError(
+        "Master key must be 32 bytes (64-char hex or base64-encoded 32 bytes)"
+    )
+
+
 def _parse_master_key_bytes(raw: bytes) -> bytes:
     """Parse raw 32-byte binary, 64-char hex, or base64-encoded 32-byte key material."""
     if not raw:
@@ -184,44 +216,11 @@ def _parse_master_key_bytes(raw: bytes) -> bytes:
     if not text:
         raise SecretMasterKeyError("Master key file is empty")
 
-    if _HEX_KEY_PATTERN.fullmatch(text):
-        decoded = bytes.fromhex(text)
-        if len(decoded) == _AES_KEY_BYTES:
-            return decoded
-
-    try:
-        decoded = base64.b64decode(text, validate=True)
-        if len(decoded) == _AES_KEY_BYTES:
-            return decoded
-    except (binascii.Error, ValueError):
-        pass
-
-    if _URLSAFE_B64_PATTERN.fullmatch(text):
-        padded = text + ("=" * (-len(text) % 4))
-        try:
-            decoded = base64.urlsafe_b64decode(padded.encode("ascii"))
-            if len(decoded) == _AES_KEY_BYTES:
-                return decoded
-        except (binascii.Error, ValueError):
-            pass
-
-    raise SecretMasterKeyError(
-        "Master key must be 32 bytes (raw binary, 64-char hex, or base64-encoded 32 bytes)"
-    )
+    return _parse_master_key_text(text)
 
 
-def load_master_key(key_file: str | Path | None = None) -> bytes:
-    """Load and validate the 256-bit master encryption key from disk.
-
-    Fails closed when the file is missing, unreadable, empty, malformed, or has
-    group/other permission bits set while permission enforcement is active.
-    Never includes key bytes in exception messages.
-    """
-    raw_path = key_file if key_file is not None else settings.NEXUS_MASTER_KEY_FILE
-    if raw_path is None or not str(raw_path).strip():
-        raise SecretMasterKeyError("Master key file path is not configured")
-
-    path = Path(raw_path)
+def _load_master_key_from_file(path: Path) -> bytes:
+    """Load and validate the 256-bit master encryption key from a file on disk."""
     try:
         st = path.stat()
     except OSError as exc:
@@ -247,6 +246,49 @@ def load_master_key(key_file: str | Path | None = None) -> bytes:
         ) from exc
 
     return _parse_master_key_bytes(raw_bytes)
+
+
+def load_master_key(key_file: str | Path | None = None) -> bytes:
+    """Load and validate the 256-bit master encryption key from disk or environment.
+
+    Precedence:
+    1. Explicit ``key_file`` argument (always loaded from that file).
+    2. Configured ``settings.NEXUS_MASTER_KEY_FILE`` when the file exists on disk.
+    3. Configured ``settings.NEXUS_MASTER_KEY`` environment variable (64-char hex or
+       base64/urlsafe-base64 decoding to 32 bytes).
+
+    Fails closed when the key is missing, unreadable, empty, malformed, or has
+    group/other permission bits set while permission enforcement is active.
+    Never includes key material in exception messages.
+    """
+    if key_file is not None:
+        if not str(key_file).strip():
+            raise SecretMasterKeyError("Master key file path is not configured")
+        return _load_master_key_from_file(Path(key_file))
+
+    raw_path = settings.NEXUS_MASTER_KEY_FILE
+    env_key = (settings.NEXUS_MASTER_KEY or "").strip()
+
+    if raw_path is not None and str(raw_path).strip():
+        path = Path(raw_path)
+        try:
+            path.stat()
+        except FileNotFoundError:
+            if env_key:
+                return _parse_master_key_text(env_key)
+            raise SecretMasterKeyError(
+                "Master key file is missing or unreadable"
+            ) from None
+        except OSError as exc:
+            raise SecretMasterKeyError(
+                "Master key file is missing or unreadable"
+            ) from exc
+        return _load_master_key_from_file(path)
+
+    if env_key:
+        return _parse_master_key_text(env_key)
+
+    raise SecretMasterKeyError("Master key is not configured")
 
 
 def _build_aad(tenant_id: str, provider: str, key_version: int) -> bytes:
@@ -972,13 +1014,13 @@ def update_tenant_quota_settings(
 
 
 def redact_secret_value(text: str, *secrets: str | None) -> str:
-    """Scrub exact submitted secret values and common secret formats from text."""
+    """Scrub exact submitted secret values, env master key, and common secret formats from text."""
     if not text:
         return text
 
     result = str(text)
     candidates: set[str] = set()
-    for secret in secrets:
+    for secret in (*secrets, settings.NEXUS_MASTER_KEY):
         if not secret or not isinstance(secret, str):
             continue
         candidates.add(secret)

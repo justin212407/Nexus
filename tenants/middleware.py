@@ -6,7 +6,7 @@ from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
 from config import settings
-from db.control import DATABASE_OPERATIONAL_ERRORS
+from db.control import DATABASE_OPERATIONAL_ERRORS, is_postgres_control_db
 from security.hosts import normalize_host
 from tenants.context import (
     TenantContext,
@@ -90,6 +90,13 @@ class TenantContextMiddleware:
                 try:
                     tenant = resolve_tenant_for_host(host)
                 except DATABASE_OPERATIONAL_ERRORS:
+                    if is_postgres_control_db():
+                        response = JSONResponse(
+                            {"detail": "Database temporarily unavailable"},
+                            status_code=503,
+                        )
+                        await response(scope, receive, send)
+                        return
                     tenant = None
 
                 if tenant is None or tenant.status not in USABLE_TENANT_STATUSES:
@@ -109,6 +116,13 @@ class TenantContextMiddleware:
                     if tenant is None:
                         tenant = get_tenant_by_slug(settings.DEFAULT_TENANT_SLUG)
                 except DATABASE_OPERATIONAL_ERRORS:
+                    if is_postgres_control_db():
+                        response = JSONResponse(
+                            {"detail": "Database temporarily unavailable"},
+                            status_code=503,
+                        )
+                        await response(scope, receive, send)
+                        return
                     tenant = None
 
                 if tenant is not None and tenant.status not in USABLE_TENANT_STATUSES:

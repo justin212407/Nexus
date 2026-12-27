@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import sqlite3
+from datetime import datetime, timezone
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from tenants.slugs import validate_tenant_id
@@ -81,15 +83,50 @@ def normalize_postgres_url(url: str) -> str:
 
 
 def postgres_tenant_schema(tenant_id: str) -> str:
-    """Derive a strictly validated PostgreSQL schema name for a tenant ID."""
+    """Derive a strictly injective, validated PostgreSQL schema name for a tenant ID."""
     validated = validate_tenant_id(tenant_id)
-    safe = validated.lower().replace("-", "_")
-    schema = f"tenant_{safe}"
+    digest = hashlib.sha256(validated.encode("utf-8")).hexdigest()[:16]
+    safe_prefix = re.sub(r"[^a-z0-9_]", "_", validated.lower())[:32].strip("_") or "t"
+    schema = f"tenant_{safe_prefix}_{digest}"
     if not _PG_TENANT_SCHEMA_PATTERN.fullmatch(schema):
         raise ValueError(
             f"Derived PostgreSQL tenant schema is invalid or exceeds 63 chars: {schema!r}"
         )
     return schema
+
+
+def postgres_archived_tenant_schema(
+    schema: str,
+    *,
+    stamp: str | None = None,
+) -> str:
+    """Derive a valid <=63-char archived PostgreSQL schema name for a tenant schema."""
+    if not isinstance(schema, str) or not _PG_IDENTIFIER_PATTERN.fullmatch(schema):
+        raise ValueError(f"Unsafe PostgreSQL schema identifier: {schema!r}")
+    ts = (
+        stamp.lower()
+        if stamp is not None
+        else datetime.now(timezone.utc).strftime("%Y%m%dt%H%M%Sz")
+    )
+    if not re.fullmatch(r"[a-z0-9_]{1,20}", ts):
+        raise ValueError(f"Unsafe archive timestamp suffix: {ts!r}")
+    # "archived_" (9) + "_" (1) + len(ts) leaves budget for schema_truncated within 63 chars.
+    max_schema_len = 63 - 10 - len(ts)
+    if len(schema) <= max_schema_len:
+        schema_truncated = schema
+    elif max_schema_len >= 18 and len(schema) > 16:
+        # Preserve the unique 16-char hash suffix when truncating long schema names.
+        prefix_len = max_schema_len - 17
+        prefix = schema[:prefix_len].rstrip("_") or "t"
+        schema_truncated = f"{prefix}_{schema[-16:]}"
+    else:
+        schema_truncated = schema[:max_schema_len].rstrip("_") or "t"
+    archived = f"archived_{schema_truncated}_{ts}"
+    if not _PG_TENANT_SCHEMA_PATTERN.fullmatch(archived):
+        raise ValueError(
+            f"Derived archived PostgreSQL schema is invalid: {archived!r}"
+        )
+    return archived
 
 
 def quote_pg_identifier(identifier: str) -> str:
@@ -499,7 +536,11 @@ class PostgresConnectionAdapter:
             self.commit()
 
 
-def open_postgres_connection(url: str) -> PostgresConnectionAdapter:
+def open_postgres_connection(
+    url: str,
+    *,
+    connect_timeout: int | None = None,
+) -> PostgresConnectionAdapter:
     """Open a wrapped PostgreSQL connection for ``url``."""
     normalized = normalize_postgres_url(url)
     if _connect_factory is not None:
@@ -509,7 +550,10 @@ def open_postgres_connection(url: str) -> PostgresConnectionAdapter:
             raise RuntimeError(
                 "psycopg is not installed; install psycopg[binary] for PostgreSQL support"
             )
-        raw_conn = psycopg.connect(normalized, autocommit=False)
+        connect_kwargs: dict[str, Any] = {"autocommit": False}
+        if connect_timeout is not None:
+            connect_kwargs["connect_timeout"] = max(1, int(connect_timeout))
+        raw_conn = psycopg.connect(normalized, **connect_kwargs)
     return PostgresConnectionAdapter(raw_conn)
 
 
@@ -523,6 +567,7 @@ __all__ = [
     "is_postgres_url",
     "normalize_postgres_url",
     "open_postgres_connection",
+    "postgres_archived_tenant_schema",
     "postgres_tenant_schema",
     "quote_pg_identifier",
     "set_connect_factory",

@@ -28,6 +28,7 @@ from db.control import (
     control_db_exists,
     get_control_session,
     init_control_db,
+    is_postgres_control_db,
 )
 from security.hosts import normalize_host
 
@@ -124,7 +125,7 @@ def create_platform_admin(
         raise ValueError(f"Invalid platform admin status: {status!r}")
 
     password_digest = hash_password(password)
-    if not control_db_exists():
+    if is_postgres_control_db() or not control_db_exists():
         init_control_db()
 
     admin_id = f"adm_{uuid.uuid4().hex[:16]}"

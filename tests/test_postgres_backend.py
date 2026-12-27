@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import datetime
+import os
 import re
 import sqlite3
 from pathlib import Path
 from typing import Any
 
+from fastapi.testclient import TestClient
 import psycopg
 import pytest
 
 from admin.auth import create_platform_admin
 from admin.service import export_tenant_data
 from config import settings
+from db import migrations as mig_mod
 from db import postgres as pg_mod
 from db.control import (
     control_db_exists,
@@ -35,6 +38,7 @@ from db.postgres import (
     HybridRow,
     is_postgres_url,
     normalize_postgres_url,
+    postgres_archived_tenant_schema,
     postgres_tenant_schema,
     quote_pg_identifier,
     translate_sql_for_postgres,
@@ -45,15 +49,29 @@ from integrations.outbound import (
     reserve_outbound_delivery,
 )
 from jobs.queue import claim_next_job, complete_job, enqueue_job
+from main import create_app
 from models.brief import TechnicalBrief
 from models.ticket import TicketContext
+from scripts.migrate_sqlite_to_postgres import (
+    migrate_tenant_sqlite_to_postgres,
+)
 from security import health as readiness
 from tenants.context import tenant_context
 from tenants.errors import TenantNotFoundError, TenantStatusError
+from tenants.secrets import (
+    delete_tenant_secret,
+    get_tenant_provider_settings,
+    get_tenant_secret,
+    list_tenant_secrets,
+    save_tenant_secret,
+    update_tenant_provider_settings,
+)
 from tenants.service import (
     create_tenant,
     delete_tenant,
+    get_tenant_by_id,
     get_tenant_by_slug,
+    tenant_db_path,
     update_tenant_status,
 )
 
@@ -70,12 +88,24 @@ _DROP_SCHEMA_RE = re.compile(
     r'\ADROP\s+SCHEMA\s+IF\s+EXISTS\s+"([a-z][a-z0-9_]{0,62})"\s+CASCADE\s*;?\Z',
     re.IGNORECASE,
 )
+_ALTER_SCHEMA_RENAME_RE = re.compile(
+    r'\AALTER\s+SCHEMA\s+"([a-z][a-z0-9_]{0,62})"\s+RENAME\s+TO\s+"([a-z][a-z0-9_]{0,62})"\s*;?\Z',
+    re.IGNORECASE,
+)
 _SET_SEARCH_PATH_RE = re.compile(
     r'\ASET\s+LOCAL\s+search_path\s+TO\s+"?([a-z][a-z0-9_]{0,62})"?\s*;?\Z',
     re.IGNORECASE,
 )
+_SET_STATEMENT_TIMEOUT_RE = re.compile(
+    r"\ASET\s+LOCAL\s+statement_timeout\s*=\s*'([^']+)'\s*;?\Z",
+    re.IGNORECASE,
+)
 _ADVISORY_LOCK_RE = re.compile(
     r"\ASELECT\s+pg_advisory_xact_lock\(\s*(\d+)\s*\)\s*;?\Z",
+    re.IGNORECASE,
+)
+_SETVAL_RE = re.compile(
+    r"\ASELECT\s+setval\s*\(",
     re.IGNORECASE,
 )
 _INFO_SCHEMA_TABLES_RE = re.compile(
@@ -136,7 +166,6 @@ def _pg_to_sqlite_emulation(sql: str, has_params: bool) -> str:
     """Convert valid PostgreSQL SQL back to SQLite syntax for the in-process fake cluster."""
     _assert_no_untranslated_qmark(sql)
 
-    # Emulate PostgreSQL DDL & timestamp expressions on SQLite backend.
     converted = re.sub(
         r"\bBIGSERIAL\s+PRIMARY\s+KEY\b",
         "INTEGER PRIMARY KEY AUTOINCREMENT",
@@ -152,7 +181,6 @@ def _pg_to_sqlite_emulation(sql: str, has_params: bool) -> str:
         "datetime('now')",
     )
 
-    # Convert psycopg pyformat placeholders (`%s` -> `?`, `%%` -> `%`) when params supplied.
     if has_params or "%s" in converted or "%%" in converted:
         out: list[str] = []
         i = 0
@@ -230,18 +258,45 @@ class _FakePostgresCursor:
             self._delegate = _MemoryResultCursor(("pg_advisory_xact_lock",), [(None,)])
             return
 
+        m = _SET_STATEMENT_TIMEOUT_RE.match(stripped)
+        if m is not None:
+            self._pg_conn.cluster.statement_timeouts.append(m.group(1))
+            self._delegate = _MemoryResultCursor((), [])
+            return
+
+        if _SETVAL_RE.match(stripped):
+            self._delegate = _MemoryResultCursor(("setval",), [(1,)])
+            return
+
         m = _CREATE_SCHEMA_RE.match(stripped)
         if m is not None:
             schema = m.group(1)
+            existed = schema in self._pg_conn.cluster.schemas
             self._pg_conn.cluster.ensure_schema(schema)
             self._pg_conn.cluster.created_schemas.append(schema)
+            if not existed:
+                self._pg_conn.created_schemas_in_tx.append(schema)
+            self._delegate = _MemoryResultCursor((), [])
+            return
+
+        m = _ALTER_SCHEMA_RENAME_RE.match(stripped)
+        if m is not None:
+            old_schema, new_schema = m.group(1), m.group(2)
+            if self._pg_conn.cluster.fail_next_alter_schema:
+                self._pg_conn.cluster.fail_next_alter_schema = False
+                raise psycopg.OperationalError("simulated ALTER SCHEMA failure")
+            self._pg_conn.rename_schema_in_tx(old_schema, new_schema)
+            self._pg_conn.cluster.renamed_schemas.append((old_schema, new_schema))
             self._delegate = _MemoryResultCursor((), [])
             return
 
         m = _DROP_SCHEMA_RE.match(stripped)
         if m is not None:
             schema = m.group(1)
-            self._pg_conn.cluster.drop_schema(schema)
+            if self._pg_conn.cluster.fail_next_drop_schema:
+                self._pg_conn.cluster.fail_next_drop_schema = False
+                raise psycopg.OperationalError("simulated DROP SCHEMA failure")
+            self._pg_conn.drop_schema_in_tx(schema)
             self._pg_conn.cluster.dropped_schemas.append(schema)
             self._delegate = _MemoryResultCursor((), [])
             return
@@ -322,18 +377,48 @@ class _FakePostgresCursor:
 
 
 class _FakePostgresConnection:
-    """DB-API connection bound to a FakePostgresCluster with schema switching."""
+    """DB-API connection bound to a FakePostgresCluster with transactional DDL emulation."""
+
+    paramstyle = "pyformat"
 
     def __init__(self, cluster: FakePostgresCluster, dsn: str) -> None:
         self.cluster = cluster
         self.dsn = dsn
         self._schema = "public"
         self._open_conns: dict[str, sqlite3.Connection] = {}
+        self.created_schemas_in_tx: list[str] = []
+        self._renamed_in_tx: list[tuple[str, str]] = []
+        self._dropped_in_tx: list[tuple[str, Path]] = []
 
     def set_schema(self, schema: str) -> None:
         if schema not in self.cluster.schemas:
             raise psycopg.OperationalError(f'schema "{schema}" does not exist')
         self._schema = schema
+
+    def rename_schema_in_tx(self, old_schema: str, new_schema: str) -> None:
+        if old_schema not in self.cluster.schemas:
+            raise psycopg.OperationalError(f'schema "{old_schema}" does not exist')
+        if new_schema in self.cluster.schemas:
+            raise psycopg.OperationalError(f'schema "{new_schema}" already exists')
+        if old_schema in self._open_conns:
+            self._open_conns.pop(old_schema).close()
+        old_path = self.cluster.schemas.pop(old_schema)
+        new_path = self.cluster.root_dir / f"{new_schema}.sqlite"
+        if old_path.exists():
+            old_path.rename(new_path)
+        self.cluster.schemas[new_schema] = new_path
+        self._renamed_in_tx.append((old_schema, new_schema))
+
+    def drop_schema_in_tx(self, schema: str) -> None:
+        if schema not in self.cluster.schemas:
+            return
+        if schema in self._open_conns:
+            self._open_conns.pop(schema).close()
+        old_path = self.cluster.schemas.pop(schema)
+        staged = self.cluster.root_dir / f".staged_drop_{schema}.sqlite"
+        if old_path.exists():
+            old_path.rename(staged)
+        self._dropped_in_tx.append((schema, staged))
 
     def active_sqlite_conn(self) -> sqlite3.Connection:
         if self._schema not in self._open_conns:
@@ -349,10 +434,39 @@ class _FakePostgresConnection:
     def commit(self) -> None:
         for conn in self._open_conns.values():
             conn.commit()
+        for _, staged in self._dropped_in_tx:
+            if staged.exists():
+                staged.unlink()
+        self.created_schemas_in_tx.clear()
+        self._renamed_in_tx.clear()
+        self._dropped_in_tx.clear()
 
     def rollback(self) -> None:
-        for conn in self._open_conns.values():
+        for conn in list(self._open_conns.values()):
             conn.rollback()
+        for conn in list(self._open_conns.values()):
+            conn.close()
+        self._open_conns.clear()
+
+        # Undo transactional DDL in reverse order.
+        for schema, staged in reversed(self._dropped_in_tx):
+            restored = self.cluster.root_dir / f"{schema}.sqlite"
+            if staged.exists():
+                staged.rename(restored)
+            self.cluster.schemas[schema] = restored
+        self._dropped_in_tx.clear()
+
+        for old_schema, new_schema in reversed(self._renamed_in_tx):
+            new_path = self.cluster.schemas.pop(new_schema, None)
+            old_path = self.cluster.root_dir / f"{old_schema}.sqlite"
+            if new_path is not None and new_path.exists():
+                new_path.rename(old_path)
+            self.cluster.schemas[old_schema] = old_path
+        self._renamed_in_tx.clear()
+
+        for schema in reversed(self.created_schemas_in_tx):
+            self.cluster.drop_schema(schema)
+        self.created_schemas_in_tx.clear()
 
     def close(self) -> None:
         for conn in self._open_conns.values():
@@ -370,9 +484,13 @@ class FakePostgresCluster:
         self.connected_urls: list[str] = []
         self.executed_sql: list[str] = []
         self.advisory_locks: list[int] = []
+        self.statement_timeouts: list[str] = []
         self.created_schemas: list[str] = []
+        self.renamed_schemas: list[tuple[str, str]] = []
         self.dropped_schemas: list[str] = []
         self.search_paths_used: list[str] = []
+        self.fail_next_alter_schema: bool = False
+        self.fail_next_drop_schema: bool = False
         self.ensure_schema("public")
 
     def ensure_schema(self, schema: str) -> Path:
@@ -500,20 +618,17 @@ def test_translate_sql_insert_or_ignore_and_timestamps_and_begin_immediate():
         "INSERT INTO incidents (ticket_id, msg) VALUES (%s, %s) ON CONFLICT DO NOTHING;"
     )
 
-    # Does not duplicate ON CONFLICT if already present
     already = translate_sql_for_postgres(
         "INSERT OR IGNORE INTO incidents (ticket_id) VALUES (?) ON CONFLICT (ticket_id) DO NOTHING"
     )
     assert already.count("ON CONFLICT") == 1
 
-    # Does not rewrite INSERT OR IGNORE inside a string literal
     literal = translate_sql_for_postgres(
         "SELECT 'INSERT OR IGNORE INTO foo' FROM incidents WHERE id = ?"
     )
     assert "ON CONFLICT" not in literal
     assert "'INSERT OR IGNORE INTO foo'" in literal
 
-    # strftime with and without space after comma
     t1 = translate_sql_for_postgres(
         "UPDATE ticket_reviews SET resolved_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE ticket_id = ?"
     )
@@ -527,13 +642,11 @@ def test_translate_sql_insert_or_ignore_and_timestamps_and_begin_immediate():
     assert "to_char(clock_timestamp() AT TIME ZONE 'UTC'" in t2
     assert "strftime" not in t2
 
-    # datetime('now')
     dt_sql = translate_sql_for_postgres("SELECT datetime('now') AS ts")
     assert dt_sql == (
         "SELECT (to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI:SS')) AS ts"
     )
 
-    # BEGIN IMMEDIATE translates cleanly to advisory lock
     assert translate_sql_for_postgres("BEGIN IMMEDIATE") == (
         f"SELECT pg_advisory_xact_lock({CONTROL_ADVISORY_LOCK_KEY})"
     )
@@ -556,10 +669,32 @@ def test_hybrid_row_mapping_and_sequence_access():
     assert dict(row) == {"id": 7, "slug": "acme", "count": 42}
 
 
-def test_postgres_tenant_schema_and_identifier_safety():
-    assert postgres_tenant_schema("ten_abc123") == "tenant_ten_abc123"
-    assert postgres_tenant_schema("Ten-ABC_99") == "tenant_ten_abc_99"
-    assert quote_pg_identifier("tenant_ten_abc123") == '"tenant_ten_abc123"'
+def test_postgres_tenant_schema_injective_and_identifier_safety():
+    # Injective across hyphen, underscore, and case differences
+    s_hyphen = postgres_tenant_schema("ten-a")
+    s_under = postgres_tenant_schema("ten_a")
+    s_upper = postgres_tenant_schema("Ten_A")
+    assert len({s_hyphen, s_under, s_upper}) == 3
+    for schema in (s_hyphen, s_under, s_upper):
+        assert re.fullmatch(r"[a-z][a-z0-9_]{1,62}", schema)
+        assert len(schema) <= 56
+
+    # Deterministic for the same tenant_id
+    assert postgres_tenant_schema("ten-a") == s_hyphen
+
+    # Even maximum-length 64-char tenant IDs stay within Postgres 63-char limit
+    long_schema = postgres_tenant_schema("a" * 64)
+    assert len(long_schema) <= 56
+    assert re.fullmatch(r"[a-z][a-z0-9_]{1,62}", long_schema)
+
+    # Archived schema names also stay strictly <= 63 chars and valid
+    archived = postgres_archived_tenant_schema(long_schema, stamp="20261227t210500z")
+    assert len(archived) <= 63
+    assert archived.startswith("archived_")
+    assert archived.endswith("_20261227t210500z")
+    assert re.fullmatch(r"[a-z][a-z0-9_]{1,62}", archived)
+
+    assert quote_pg_identifier(s_under) == f'"{s_under}"'
     assert quote_pg_identifier("public") == '"public"'
 
     for unsafe in [
@@ -572,10 +707,6 @@ def test_postgres_tenant_schema_and_identifier_safety():
     ]:
         with pytest.raises((TenantNotFoundError, ValueError)):
             postgres_tenant_schema(unsafe)
-
-    # Rejects identifier that would exceed PostgreSQL's 63-byte NAMEDATALEN limit
-    with pytest.raises(ValueError):
-        postgres_tenant_schema("a" * 58)
 
     for unsafe_ident in ['foo"bar', "123start", "UPPER", "has-dash", ""]:
         with pytest.raises(ValueError):
@@ -603,14 +734,12 @@ def test_postgres_init_db_migrations_and_neon_url_normalization(fake_pg_cluster)
     assert first["control"].current_version == "0005_totp_oidc"
     assert len(first["tenants"]) == 1
 
-    # URL normalization converted postgres:// -> postgresql:// for psycopg3
     assert all(
         url.startswith("postgresql://") and "sslmode=require" in url
         for url in fake_pg_cluster.connected_urls
     )
     assert CONTROL_ADVISORY_LOCK_KEY in fake_pg_cluster.advisory_locks
 
-    # Second run is strictly idempotent
     second = init_db()
     assert second["control"].applied == ()
     assert second["control"].total_versions == first["control"].total_versions
@@ -621,7 +750,46 @@ def test_postgres_init_db_migrations_and_neon_url_normalization(fake_pg_cluster)
     assert default_schema in fake_pg_cluster.schemas
 
 
-def test_postgres_tenant_schema_isolation_and_delete_cascade(fake_pg_cluster):
+def test_postgres_injective_tenant_schemas_prevent_hyphen_underscore_collision(
+    fake_pg_cluster,
+):
+    """Regression test for Critical #1: ten-a and ten_a must never share a schema."""
+    init_db()
+
+    t_hyphen, _ = create_tenant("alpha-one", "Alpha Hyphen", tenant_id="ten-a")
+    t_under, _ = create_tenant("alpha-two", "Alpha Underscore", tenant_id="ten_a")
+
+    schema_hyphen = postgres_tenant_schema(t_hyphen.id)
+    schema_under = postgres_tenant_schema(t_under.id)
+    assert schema_hyphen != schema_under
+    assert schema_hyphen in fake_pg_cluster.schemas
+    assert schema_under in fake_pg_cluster.schemas
+
+    ticket_h, brief_h = _sample_ticket_and_brief("TKT-HYPHEN-1", "h@alpha.io")
+    ticket_u, brief_u = _sample_ticket_and_brief("TKT-UNDER-1", "u@alpha.io")
+    with tenant_context(t_hyphen.id):
+        save_brief(ticket_h, brief_h)
+    with tenant_context(t_under.id):
+        save_brief(ticket_u, brief_u)
+
+    # Strictly isolated in both directions
+    with tenant_context(t_hyphen.id):
+        assert ticket_exists("TKT-HYPHEN-1")
+        assert not ticket_exists("TKT-UNDER-1")
+    with tenant_context(t_under.id):
+        assert ticket_exists("TKT-UNDER-1")
+        assert not ticket_exists("TKT-HYPHEN-1")
+
+    # Permanently deleting ten-a leaves ten_a and its data intact
+    delete_tenant(t_hyphen.id, archive=False)
+    assert schema_hyphen not in fake_pg_cluster.schemas
+    assert schema_under in fake_pg_cluster.schemas
+    with tenant_context(t_under.id):
+        assert ticket_exists("TKT-UNDER-1")
+        assert get_brief_by_ticket_id("TKT-UNDER-1") is not None
+
+
+def test_postgres_tenant_schema_isolation_and_export(fake_pg_cluster):
     init_db()
 
     acme, acme_mig = create_tenant("acme", "Acme Corp")
@@ -630,15 +798,12 @@ def test_postgres_tenant_schema_isolation_and_delete_cascade(fake_pg_cluster):
     acme_schema = postgres_tenant_schema(acme.id)
     globex_schema = postgres_tenant_schema(globex.id)
     assert acme_schema != globex_schema
-    assert acme_schema in fake_pg_cluster.schemas
-    assert globex_schema in fake_pg_cluster.schemas
     assert acme_mig.current_version == "0001_initial"
     assert globex_mig.current_version == "0001_initial"
 
     ticket, brief = _sample_ticket_and_brief("TKT-PG-1", "alice@acme.io")
     with tenant_context(acme.id):
         save_brief(ticket, brief)
-        # Idempotent duplicate save via INSERT OR IGNORE -> ON CONFLICT DO NOTHING
         save_brief(ticket, brief)
         assert ticket_exists("TKT-PG-1")
         loaded = get_brief_by_ticket_id("TKT-PG-1")
@@ -650,14 +815,12 @@ def test_postgres_tenant_schema_isolation_and_delete_cascade(fake_pg_cluster):
         assert get_stats("severity") == {"high": 1}
         assert get_avg_confidence() == 91.0
 
-    # Globex schema cannot see Acme's brief
     with tenant_context(globex.id):
         assert not ticket_exists("TKT-PG-1")
         assert get_brief_by_ticket_id("TKT-PG-1") is None
         assert get_recent_briefs() == []
         assert get_avg_confidence() == 0.0
 
-    # Explicit tenant_id routing in get_session(tenant_id=...)
     with get_session(tenant_id=acme.id) as db:
         row = db.execute(
             "SELECT ticket_id FROM incidents WHERE ticket_id = ?",
@@ -665,57 +828,137 @@ def test_postgres_tenant_schema_isolation_and_delete_cascade(fake_pg_cluster):
         ).fetchone()
         assert row is not None and row["ticket_id"] == "TKT-PG-1"
 
-    # Admin data export reads from Postgres tenant schema cleanly
     exported = export_tenant_data(acme.id, admin_id="adm_test")
     assert len(exported["incidents"]) == 1
     assert exported["incidents"][0]["ticket_id"] == "TKT-PG-1"
 
-    # Suspended tenant cannot open a tenant session
     update_tenant_status(globex.id, "suspended")
     with pytest.raises(TenantStatusError):
         with get_session(tenant_id=globex.id):
             pass
 
-    # Deleting Acme executes DROP SCHEMA ... CASCADE and removes its schema
-    deletion = delete_tenant(acme.id)
-    assert deletion["status"] == "deleted"
-    assert deletion["archived"] is False
-    assert deletion["data_removed"] is True
-    assert acme_schema in fake_pg_cluster.dropped_schemas
-    assert acme_schema not in fake_pg_cluster.schemas
-    # Globex schema remains untouched
-    assert globex_schema in fake_pg_cluster.schemas
 
-
-def test_postgres_create_tenant_rolls_back_schema_on_migration_failure(
-    fake_pg_cluster,
-    monkeypatch,
-):
+def test_postgres_delete_tenant_archive_drop_and_atomic_rollback(fake_pg_cluster):
+    """Regression test for Major #4: archive=True renames, archive=False drops, errors roll back atomically."""
     init_db()
 
-    def _boom(*args, **kwargs):
-        # Simulate failure after schema creation
-        schema = postgres_tenant_schema(kwargs["tenant_id"])
-        fake_pg_cluster.ensure_schema(schema)
-        raise RuntimeError("simulated migration failure")
+    t_archive, _ = create_tenant("keep-archive", "Archive Corp")
+    t_drop, _ = create_tenant("purge-me", "Purge Corp")
+    t_fail, _ = create_tenant("fail-del", "Fail Corp")
 
-    monkeypatch.setattr("tenants.service.migrate_tenant_db", _boom)
+    schema_archive = postgres_tenant_schema(t_archive.id)
+    schema_drop = postgres_tenant_schema(t_drop.id)
+    schema_fail = postgres_tenant_schema(t_fail.id)
 
-    with pytest.raises(RuntimeError, match="simulated migration failure"):
+    # (a) archive=True renames and preserves the tenant schema
+    res_archive = delete_tenant(t_archive.id, archive=True)
+    assert res_archive["status"] == "deleted"
+    assert res_archive["archived"] is True
+    assert res_archive["data_removed"] is True
+    archived_schema = res_archive["archived_path"]
+    assert archived_schema is not None
+    assert archived_schema.startswith("archived_")
+    assert len(archived_schema) <= 63
+    assert schema_archive not in fake_pg_cluster.schemas
+    assert archived_schema in fake_pg_cluster.schemas
+    assert (schema_archive, archived_schema) in fake_pg_cluster.renamed_schemas
+    assert schema_archive not in fake_pg_cluster.dropped_schemas
+
+    # (b) archive=False permanently drops the tenant schema
+    res_drop = delete_tenant(t_drop.id, archive=False)
+    assert res_drop["status"] == "deleted"
+    assert res_drop["archived"] is False
+    assert res_drop["archived_path"] is None
+    assert res_drop["data_removed"] is True
+    assert schema_drop in fake_pg_cluster.dropped_schemas
+    assert schema_drop not in fake_pg_cluster.schemas
+
+    # (c) Failure during ALTER SCHEMA rolls back tenants.status atomically
+    fake_pg_cluster.fail_next_alter_schema = True
+    with pytest.raises(psycopg.OperationalError, match="simulated ALTER SCHEMA failure"):
+        delete_tenant(t_fail.id, archive=True)
+
+    still_active = get_tenant_by_id(t_fail.id)
+    assert still_active is not None
+    assert still_active.status == "active"
+    assert still_active.deleted_at is None
+    assert schema_fail in fake_pg_cluster.schemas
+
+
+def test_postgres_create_tenant_relies_on_transactional_rollback_without_unlocked_drop(
+    fake_pg_cluster,
+    monkeypatch,
+    tmp_path,
+):
+    """Regression test for Major #3: failed migration rolls back CREATE SCHEMA transactionally with no unlocked DROP."""
+    init_db()
+
+    # Point tenant Postgres migrations to a dir with an invalid SQL statement so
+    # run_postgres_migrations creates the schema inside its tx and then fails.
+    bad_dir = tmp_path / "bad_tenant_migrations"
+    bad_dir.mkdir()
+    (bad_dir / "0001_broken.sql").write_text(
+        "CREATE TABLE ok_table (id TEXT PRIMARY KEY);\nINVALID SYNTAX BOOM;",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mig_mod, "POSTGRES_TENANT_MIGRATIONS_DIR", bad_dir)
+
+    with pytest.raises(psycopg.OperationalError):
         create_tenant("broken-co", "Broken Co", tenant_id="ten_broken1")
 
     expected_schema = postgres_tenant_schema("ten_broken1")
-    assert expected_schema in fake_pg_cluster.dropped_schemas
+    # Transactional rollback removed the uncommitted schema without an unlocked DROP SCHEMA
     assert expected_schema not in fake_pg_cluster.schemas
+    assert fake_pg_cluster.dropped_schemas == []
     pending = get_tenant_by_slug("broken-co")
     assert pending is not None and pending.status == "pending"
 
 
-def test_postgres_health_checks(fake_pg_cluster):
+def test_postgres_tenant_secrets_and_provider_settings_without_sqlite_file(
+    fake_pg_cluster,
+    monkeypatch,
+    tmp_path,
+):
+    """Regression test for Major #2: secrets and provider settings work on Postgres with no SQLite DB."""
+    key_file = tmp_path / "master.key"
+    key_file.write_bytes(os.urandom(32))
+    monkeypatch.setattr(settings, "NEXUS_MASTER_KEY_FILE", str(key_file))
+    monkeypatch.setattr(settings, "ENFORCE_KEY_FILE_PERMISSIONS", False)
+
+    init_db()
+    tenant, _ = create_tenant("sec-co", "Secret Co")
+
+    updated_settings = update_tenant_provider_settings(
+        tenant.id,
+        {
+            "outbound_slack_enabled": True,
+            "slack_channel": "#pg-escalations",
+        },
+    )
+    assert updated_settings["outbound_slack_enabled"] is True
+
+    fetched_settings = get_tenant_provider_settings(tenant.id)
+    assert fetched_settings["slack_channel"] == "#pg-escalations"
+
+    save_tenant_secret(tenant.id, "slack", "xoxb-postgres-test-secret")
+    listed = list_tenant_secrets(tenant.id)
+    assert len(listed) == 1
+    assert listed[0].provider == "slack"
+    assert get_tenant_secret(tenant.id, "slack") == "xoxb-postgres-test-secret"
+    assert delete_tenant_secret(tenant.id, "slack") is True
+    assert get_tenant_secret(tenant.id, "slack") is None
+
+
+def test_postgres_readiness_timeouts_and_nonblocking_ready_endpoint(
+    fake_pg_cluster,
+    monkeypatch,
+):
+    """Regression test for Major #5: short timeouts + asyncio.to_thread in /ready."""
     # Before migrations, schema is missing
     ok_before, detail_before = readiness.check_database()
     assert not ok_before
     assert detail_before == "schema_missing"
+    assert "2000" in fake_pg_cluster.statement_timeouts
 
     migrate_control_db()
 
@@ -731,6 +974,88 @@ def test_postgres_health_checks(fake_pg_cluster):
     assert ok_disk is True
     assert "MB free" in detail_disk
 
+    # Verify connect_timeout=2 is forwarded when psycopg.connect is called directly
+    captured_kwargs: dict[str, Any] = {}
+
+    def _spy_connect(dsn: str, **kwargs):
+        captured_kwargs.update(kwargs)
+        return fake_pg_cluster.connect(dsn)
+
+    monkeypatch.setattr(pg_mod, "_connect_factory", None)
+    monkeypatch.setattr(psycopg, "connect", _spy_connect)
+    ok_spy, detail_spy = readiness.check_database()
+    assert ok_spy is True
+    assert detail_spy == "ok"
+    assert captured_kwargs.get("connect_timeout") == 2
+
+    # Exercise async /ready endpoint using asyncio.to_thread
+    monkeypatch.setattr(pg_mod, "_connect_factory", fake_pg_cluster.connect)
+    monkeypatch.setattr(settings, "JOB_WORKER_ENABLED", False)
+    app = create_app()
+    client = TestClient(app)
+    resp = client.get("/ready")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ready"
+    assert body["checks"]["database"] == {"ok": True, "detail": "ok"}
+    assert body["checks"]["data_directory"] == {
+        "ok": True,
+        "detail": "postgres_managed",
+    }
+
+
+def test_health_backend_selective_filesystem_checks(monkeypatch, tmp_path):
+    """Regression test for Minor #6: SQLite control + Postgres tenant ignores unusable TENANTS_DATA_DIR."""
+    control_db = tmp_path / "ctrl" / "control.db"
+    # Place a regular file where TENANTS_DATA_DIR points so mkdir() would fail if checked
+    unusable_tenants_dir = tmp_path / "not_a_dir"
+    unusable_tenants_dir.write_text("blocker", encoding="utf-8")
+
+    monkeypatch.setattr(settings, "CONTROL_DATABASE_URL", f"sqlite:///{control_db}")
+    monkeypatch.setattr(
+        settings,
+        "DATABASE_URL",
+        "postgresql://nexus:secret@ep-demo.neon.tech/neondb?sslmode=require",
+    )
+    monkeypatch.setattr(settings, "TENANTS_DATA_DIR", str(unusable_tenants_dir))
+
+    assert not is_postgres_control_db()
+    assert is_postgres_tenant_db()
+
+    ok_dir, detail_dir = readiness.check_data_directory()
+    assert ok_dir is True
+    assert detail_dir == "ok"
+
+    ok_disk, detail_disk = readiness.check_disk_space()
+    assert ok_disk is True
+    assert "MB free" in detail_disk
+
+
+def test_postgres_create_platform_admin_initializes_fresh_unmigrated_db(fake_pg_cluster):
+    """Regression test for Minor #7: create_platform_admin works directly on a fresh Postgres DB."""
+    admin = create_platform_admin("bootstrap@nexus.dev", "SuperStrongPassword!123")
+    assert admin.email == "bootstrap@nexus.dev"
+    assert admin.status == "active"
+
+
+def test_postgres_middleware_returns_503_on_database_outage(fake_pg_cluster, monkeypatch):
+    """Regression test for Minor #8: Postgres operational errors in middleware yield HTTP 503."""
+    init_db()
+
+    def _pg_down(_host):
+        raise psycopg.OperationalError("connection to server lost")
+
+    monkeypatch.setattr("tenants.middleware.resolve_tenant_for_host", _pg_down)
+    monkeypatch.setattr(settings, "PRODUCTION_MODE", True)
+    monkeypatch.setattr(settings, "BASE_DOMAIN", "nexus.example.com")
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", "*.nexus.example.com,nexus.example.com")
+
+    app = create_app()
+    client = TestClient(app)
+    resp = client.get("/history", headers={"host": "acme.nexus.example.com"})
+    assert resp.status_code == 503
+    assert resp.json() == {"detail": "Database temporarily unavailable"}
+
 
 def test_postgres_control_session_advisory_lock_and_cross_module_flows(fake_pg_cluster):
     init_db()
@@ -743,13 +1068,11 @@ def test_postgres_control_session_advisory_lock_and_cross_module_flows(fake_pg_c
     assert len(fake_pg_cluster.advisory_locks) == locks_before + 1
     assert fake_pg_cluster.advisory_locks[-1] == CONTROL_ADVISORY_LOCK_KEY
 
-    # Platform admin duplicate email raises ValueError via DATABASE_INTEGRITY_ERRORS
     admin = create_platform_admin("ops@nexus.dev", "SuperStrongPassword!123")
     assert admin.email == "ops@nexus.dev"
     with pytest.raises(ValueError, match="already exists"):
         create_platform_admin("ops@nexus.dev", "AnotherPassword!123")
 
-    # Outbound reservation + replay via SAVEPOINT & DATABASE_INTEGRITY_ERRORS + id DESC ordering
     first_receipt, created = reserve_outbound_delivery(
         tenant.id,
         "TKT-OUT-1",
@@ -773,7 +1096,6 @@ def test_postgres_control_session_advisory_lock_and_cross_module_flows(fake_pg_c
     assert len(deliveries) == 1
     assert deliveries[0]["id"] == first_receipt.id
 
-    # Durable job queue enqueue/claim/complete on Postgres
     job, job_created = enqueue_job(
         tenant.id,
         "TKT-JOB-1",
@@ -785,7 +1107,6 @@ def test_postgres_control_session_advisory_lock_and_cross_module_flows(fake_pg_c
     done = complete_job(job.id, worker_id="worker-pg-1", expected_attempts=1)
     assert done is not None and done.status == "completed"
 
-    # BEGIN IMMEDIATE + strftime inside tenant session (as used by api/actions.py)
     ticket, brief = _sample_ticket_and_brief("TKT-ACT-1", "bob@acme.io")
     with tenant_context(tenant.id):
         save_brief(ticket, brief)
@@ -802,3 +1123,80 @@ def test_postgres_control_session_advisory_lock_and_cross_module_flows(fake_pg_c
                 ("TKT-ACT-1",),
             ).fetchone()
             assert check is not None and check["resolved_at"] is not None
+
+
+def test_sqlite_to_postgres_migration_per_tenant_schema_readable_by_runtime(
+    monkeypatch,
+    tmp_path,
+):
+    """Regression test for Major #9: --schema-mode per-tenant migrates SQLite tenant DB into runtime schema."""
+    # Step 1: Populate a real SQLite tenant database.
+    sqlite_control = tmp_path / "sqlite_src" / "control.db"
+    sqlite_tenants = tmp_path / "sqlite_src" / "tenants"
+    monkeypatch.setattr(settings, "CONTROL_DATABASE_URL", f"sqlite:///{sqlite_control}")
+    monkeypatch.setattr(settings, "DATABASE_URL", f"sqlite:///{tmp_path / 'unused.db'}")
+    monkeypatch.setattr(settings, "TENANTS_DATA_DIR", str(sqlite_tenants))
+    monkeypatch.setattr(settings, "PRODUCTION_MODE", False)
+    monkeypatch.setattr(settings, "BASE_DOMAIN", "")
+
+    init_db()
+    sqlite_tenant, _ = create_tenant("migrate-co", "Migrate Co", tenant_id="ten_mig_01")
+    ticket, brief = _sample_ticket_and_brief("TKT-MIG-42", "migrated@acme.io")
+    with tenant_context(sqlite_tenant.id):
+        save_brief(ticket, brief)
+        with get_session() as db:
+            db.execute(
+                """INSERT INTO review_actions
+                   (request_id, ticket_id, action, content, destination)
+                   VALUES (?, ?, ?, ?, ?)""",
+                ("req-mig-0001", "TKT-MIG-42", "note", "Migrated note", "intercom"),
+            )
+    source_sqlite_path = tenant_db_path(sqlite_tenant.id)
+    assert source_sqlite_path.exists()
+
+    # Step 2: Switch to PostgreSQL runtime backed by FakePostgresCluster.
+    cluster = FakePostgresCluster(tmp_path / "pg_target")
+    monkeypatch.setattr(pg_mod, "_connect_factory", cluster.connect)
+    monkeypatch.setattr(
+        settings,
+        "CONTROL_DATABASE_URL",
+        "postgresql://nexus:secret@ep-demo.neon.tech/neondb?sslmode=require",
+    )
+    init_db()
+    # Register the tenant row in Postgres control DB with matching tenant_id
+    create_tenant("migrate-co", "Migrate Co", tenant_id="ten_mig_01")
+
+    # Step 3: Run migrate_sqlite_to_postgres in per-tenant schema mode + SQL export check.
+    sql_export = tmp_path / "per_tenant_export.sql"
+    target_conn = cluster.connect("postgresql://nexus:secret@ep-demo.neon.tech/neondb")
+    try:
+        report = migrate_tenant_sqlite_to_postgres(
+            source_sqlite=source_sqlite_path,
+            tenant_id="ten_mig_01",
+            schema_mode="per-tenant",
+            output_sql=sql_export,
+            target_conn=target_conn,
+            verify=True,
+        )
+    finally:
+        target_conn.close()
+
+    expected_schema = postgres_tenant_schema("ten_mig_01")
+    assert report.schema_mode == "per-tenant"
+    assert report.target_schema == expected_schema
+    assert report.verification is not None and report.verification.verified is True
+    exported_sql = sql_export.read_text(encoding="utf-8")
+    assert f'CREATE SCHEMA IF NOT EXISTS "{expected_schema}";' in exported_sql
+    assert f'SET LOCAL search_path TO "{expected_schema}";' in exported_sql
+
+    # Step 4: Verify migrated tickets and review_actions are immediately readable via db/session.py + db/ops.py!
+    with tenant_context("ten_mig_01"):
+        assert ticket_exists("TKT-MIG-42")
+        loaded_brief = get_brief_by_ticket_id("TKT-MIG-42")
+        assert loaded_brief is not None
+        assert loaded_brief["affected_service"] == "checkout-api"
+        recent = get_recent_briefs()
+        assert len(recent) == 1
+        assert recent[0]["ticket_id"] == "TKT-MIG-42"
+        assert len(recent[0]["actions"]) == 1
+        assert recent[0]["actions"][0]["request_id"] == "req-mig-0001"

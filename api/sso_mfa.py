@@ -515,8 +515,12 @@ async def oidc_callback(
     error_description: str | None = Query(default=None),
 ):
     """Complete an OIDC callback: verify flow cookie, PKCE token exchange, RS256 ID token, and tenant user."""
-    tenant = _require_active_tenant()
+    single_host = _is_single_host_mode()
     client_ip = get_client_ip(request)
+    tenant: TenantRecord | None = None
+
+    if not single_host:
+        tenant = _require_active_tenant()
     auth_rate_limiter.enforce_ip_and_email("oidc_callback", client_ip=client_ip)
 
     try:
@@ -524,24 +528,48 @@ async def oidc_callback(
     except OidcError as exc:
         return _oidc_error_response(exc.status_code, exc.detail)
 
+    raw_cookie = request.cookies.get(OIDC_FLOW_COOKIE_NAME)
+
     if error:
+        audit_tenant_id = tenant.id if tenant is not None else None
+        if audit_tenant_id is None and raw_cookie and state:
+            try:
+                err_flow = verify_flow_cookie(
+                    raw_cookie,
+                    provider_config=provider_config,
+                    expected_tenant_id=None,
+                    expected_state=state,
+                )
+                audit_tenant_id = err_flow.tenant_id
+            except OidcError:
+                audit_tenant_id = None
         record_audit_event(
             action="auth.oidc_login_failed",
             actor_type="anonymous",
-            tenant_id=tenant.id,
+            tenant_id=audit_tenant_id,
             detail={"provider": provider_config.provider, "reason": "idp_error"},
             ip_address=client_ip,
         )
         return _oidc_error_response(401, "OIDC authentication was denied by the identity provider")
 
-    raw_cookie = request.cookies.get(OIDC_FLOW_COOKIE_NAME)
     try:
         flow = verify_flow_cookie(
             raw_cookie,
             provider_config=provider_config,
-            expected_tenant_id=tenant.id,
+            expected_tenant_id=tenant.id if tenant is not None else None,
             expected_state=state,
         )
+        if single_host:
+            resolved_tenant = get_tenant_by_id(flow.tenant_id)
+            if resolved_tenant is None or resolved_tenant.status == "deleted":
+                return _oidc_error_response(404, "Tenant not found")
+            if resolved_tenant.status == "suspended":
+                return _oidc_error_response(403, "Tenant suspended")
+            if resolved_tenant.status != "active":
+                return _oidc_error_response(403, "Tenant is not active")
+            tenant = resolved_tenant
+
+        assert tenant is not None
         expected_redirect_uri = _build_oidc_callback_uri(
             request,
             tenant.slug,
@@ -575,7 +603,7 @@ async def oidc_callback(
         record_audit_event(
             action="auth.oidc_login_failed",
             actor_type="anonymous",
-            tenant_id=tenant.id,
+            tenant_id=tenant.id if tenant is not None else None,
             detail={"provider": provider_config.provider, "reason": exc.reason},
             ip_address=client_ip,
         )

@@ -2,20 +2,26 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
 import hashlib
 import hmac
 import json
 import os
 import re
+import time
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from fastapi.testclient import TestClient
 
 from admin.auth import create_platform_admin
+from api import auth as api_auth
 from auth import email as auth_email
+from auth import oidc as auth_oidc
 from auth import turnstile as auth_turnstile
 from auth.rate_limit import auth_rate_limiter
 from auth.totp import generate_totp_code
@@ -699,3 +705,272 @@ def test_subdomain_mode_unchanged_when_single_host_mode_disabled(tmp_path, monke
     assert cross.status_code == 404
     assert get_tenant_by_slug("globex") is not None
     assert get_job_by_ticket(globex.id, "sub-tkt-1") is None
+
+
+def _b64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+
+
+def _int_to_b64url(value: int) -> str:
+    length = max(1, (value.bit_length() + 7) // 8)
+    return _b64url(value.to_bytes(length, "big"))
+
+
+def _generate_rsa_jwk_pair(kid: str = "single-host-kid-1") -> tuple[rsa.RSAPrivateKey, dict]:
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    pub_numbers = private_key.public_key().public_numbers()
+    jwk = {
+        "kty": "RSA",
+        "use": "sig",
+        "alg": "RS256",
+        "kid": kid,
+        "n": _int_to_b64url(pub_numbers.n),
+        "e": _int_to_b64url(pub_numbers.e),
+    }
+    return private_key, jwk
+
+
+def _sign_rs256_jwt(private_key: rsa.RSAPrivateKey, claims: dict, *, kid: str) -> str:
+    header = {"alg": "RS256", "typ": "JWT", "kid": kid}
+    header_b64 = _b64url(json.dumps(header, separators=(",", ":")).encode("utf-8"))
+    payload_b64 = _b64url(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+    signing_input = f"{header_b64}.{payload_b64}".encode("ascii")
+    signature = private_key.sign(signing_input, padding.PKCS1v15(), hashes.SHA256())
+    return f"{header_b64}.{payload_b64}.{_b64url(signature)}"
+
+
+def test_single_host_anonymous_oidc_start_and_callback_end_to_end(
+    single_host_env,
+    monkeypatch,
+):
+    app, sent_emails = single_host_env
+    auth_oidc.clear_jwks_cache()
+    monkeypatch.setattr(settings, "OIDC_ENABLED", True)
+    monkeypatch.setattr(settings, "OIDC_GOOGLE_CLIENT_ID", "google-client-single-host")
+    monkeypatch.setattr(
+        settings,
+        "OIDC_GOOGLE_CLIENT_SECRET",
+        "google-secret-single-host",
+    )
+
+    acme_signup, _ = _signup_and_verify(
+        app,
+        sent_emails,
+        display_name="Acme OIDC",
+        slug="acme",
+        email="sso@acme.test",
+        password="OidcUserPassword!2026",
+    )
+
+    private_key, jwk = _generate_rsa_jwk_pair(kid="sh-google-1")
+    captured: dict[str, str] = {}
+
+    def _mock_google(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://www.googleapis.com/oauth2/v3/certs":
+            return httpx.Response(200, json={"keys": [jwk]})
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            now_ts = int(time.time())
+            id_token = _sign_rs256_jwt(
+                private_key,
+                {
+                    "iss": "https://accounts.google.com",
+                    "aud": "google-client-single-host",
+                    "sub": "google-sub-acme-001",
+                    "email": "sso@acme.test",
+                    "email_verified": True,
+                    "nonce": captured["nonce"],
+                    "iat": now_ts - 5,
+                    "exp": now_ts + 300,
+                },
+                kid="sh-google-1",
+            )
+            return httpx.Response(200, json={"id_token": id_token})
+        return httpx.Response(404, json={"error": "unexpected_url"})
+
+    monkeypatch.setattr(auth_oidc, "_http_transport", httpx.MockTransport(_mock_google))
+
+    # Anonymous browser client (NO session cookie) starts and completes OIDC on single host.
+    anon = TestClient(app, base_url=SINGLE_HOST_URL)
+    start_resp = anon.get("/auth/oidc/google/start", params={"tenant_slug": "acme"})
+    assert start_resp.status_code == 200, start_resp.text
+    start_body = start_resp.json()
+    auth_qs = parse_qs(urlparse(start_body["authorization_url"]).query)
+    captured["nonce"] = auth_qs["nonce"][0]
+    state = start_body["state"]
+    assert auth_qs["redirect_uri"][0] == f"{SINGLE_HOST_URL}/auth/oidc/google/callback"
+
+    callback_resp = anon.get(
+        "/auth/oidc/google/callback",
+        params={"code": "google-auth-code-123", "state": state},
+    )
+    assert callback_resp.status_code == 200, callback_resp.text
+    cb_body = callback_resp.json()
+    assert cb_body["status"] == "authenticated"
+    assert cb_body["provider"] == "google"
+    assert cb_body["user"]["email"] == "sso@acme.test"
+    assert cb_body["user"]["tenant_id"] == acme_signup["tenant_id"]
+    assert cb_body["user"]["tenant_slug"] == "acme"
+
+    # Host-only session cookie is active for subsequent requests.
+    me_resp = anon.get("/auth/me")
+    assert me_resp.status_code == 200
+    assert me_resp.json()["tenant_slug"] == "acme"
+
+    # Suspended tenant fails anonymous callback with 403.
+    anon_suspended = TestClient(app, base_url=SINGLE_HOST_URL)
+    start_2 = anon_suspended.get(
+        "/auth/oidc/google/start", params={"tenant_slug": "acme"}
+    )
+    assert start_2.status_code == 200
+    state_2 = start_2.json()["state"]
+    update_tenant_status(acme_signup["tenant_id"], "suspended")
+    cb_suspended = anon_suspended.get(
+        "/auth/oidc/google/callback",
+        params={"code": "code-2", "state": state_2},
+    )
+    assert cb_suspended.status_code == 403
+    auth_oidc.clear_jwks_cache()
+
+
+def test_path_scoped_webhook_rejected_outside_single_host_mode(tmp_path, monkeypatch):
+    """With SINGLE_HOST_MODE=False, local mode cannot target another tenant via path slug."""
+    master_key_hex = os.urandom(32).hex()
+    monkeypatch.setattr(settings, "PRODUCTION_MODE", False)
+    monkeypatch.setattr(settings, "SINGLE_HOST_MODE", False)
+    monkeypatch.setattr(settings, "BASE_DOMAIN", "")
+    monkeypatch.setattr(settings, "ALLOWED_HOSTS", "localhost,127.0.0.1,testserver")
+    monkeypatch.setattr(settings, "NEXUS_MASTER_KEY", master_key_hex)
+    monkeypatch.setattr(settings, "RATE_LIMIT_ENABLED", False)
+    monkeypatch.setattr(settings, "JOB_WORKER_ENABLED", False)
+    monkeypatch.setattr(
+        settings,
+        "CONTROL_DATABASE_URL",
+        f"sqlite:///{tmp_path}/local_wh_control.db",
+    )
+    monkeypatch.setattr(
+        settings,
+        "TENANTS_DATA_DIR",
+        str(tmp_path / "local_wh_tenants"),
+    )
+
+    init_control_db()
+    default_tenant, _ = create_tenant(
+        settings.DEFAULT_TENANT_SLUG,
+        "Default Workspace",
+        status="active",
+    )
+    other_tenant, _ = create_tenant("other", "Other Workspace", status="active")
+    save_tenant_secret(default_tenant.id, "intercom_webhook", "default_wh_secret_12345")
+    save_tenant_secret(other_tenant.id, "intercom_webhook", "other_wh_secret_67890")
+
+    app = create_app()
+    client = TestClient(app, base_url="http://localhost")
+
+    other_body = _intercom_payload("local-other-1", "u@other.test", "Cross-tenant try")
+    rejected = client.post(
+        "/webhook/intercom/other",
+        content=other_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Hub-Signature-256": _sign_body(other_body, "other_wh_secret_67890"),
+        },
+    )
+    assert rejected.status_code == 404
+    assert get_job_by_ticket(other_tenant.id, "local-other-1") is None
+
+    # Matching host-bound default tenant still works.
+    default_body = _intercom_payload("local-def-1", "u@default.test", "Valid default")
+    allowed = client.post(
+        f"/webhook/intercom/{settings.DEFAULT_TENANT_SLUG}",
+        content=default_body,
+        headers={
+            "Content-Type": "application/json",
+            "X-Hub-Signature-256": _sign_body(default_body, "default_wh_secret_12345"),
+        },
+    )
+    assert allowed.status_code == 200
+    assert allowed.json()["status"] == "queued"
+    assert get_job_by_ticket(default_tenant.id, "local-def-1") is not None
+
+
+def test_single_host_slugless_login_enforces_per_workspace_lockout_before_password_verify(
+    single_host_env,
+    monkeypatch,
+):
+    app, sent_emails = single_host_env
+    monkeypatch.setattr(settings, "LOGIN_LOCKOUT_THRESHOLD", 3)
+    monkeypatch.setattr(settings, "AUTH_RATE_LIMIT_PER_MINUTE", 100)
+
+    email = "locked@acme.test"
+    valid_pw = "ValidLockedPassword!2026"
+    _signup_and_verify(
+        app,
+        sent_emails,
+        display_name="Acme Lockout",
+        slug="acme",
+        email=email,
+        password=valid_pw,
+    )
+
+    client = TestClient(app, base_url=SINGLE_HOST_URL)
+
+    # Trigger per-workspace lockout on acme using explicit tenant_slug.
+    for _ in range(3):
+        resp = client.post(
+            "/auth/login",
+            json={
+                "email": email,
+                "password": "WrongPassword!9999",
+                "tenant_slug": "acme",
+            },
+        )
+        assert resp.status_code == 401
+
+    # Spy on verify_password to prove locked acme's real hash is never verified on slugless login.
+    seen_hashes: list[str | None] = []
+    real_verify = api_auth.verify_password
+
+    def _spy_verify(password_hash, password):
+        seen_hashes.append(password_hash)
+        return real_verify(password_hash, password)
+
+    monkeypatch.setattr(api_auth, "verify_password", _spy_verify)
+
+    slugless = client.post(
+        "/auth/login",
+        json={"email": email, "password": valid_pw},
+    )
+    assert slugless.status_code == 429
+    assert "Retry-After" in slugless.headers
+    # Only dummy Argon2id verification (None hash) ran, never the locked workspace's stored hash.
+    assert seen_hashes == [None]
+
+    # Add a second unlocked workspace for the same email with a distinct password:
+    # slugless login still skips locked acme (401 for acme password) and allows unlocked globex!
+    globex_pw = "UnlockedGlobexPass!2026"
+    _signup_and_verify(
+        app,
+        sent_emails,
+        display_name="Globex Unlocked",
+        slug="globex",
+        email=email,
+        password=globex_pw,
+    )
+
+    seen_hashes.clear()
+    try_acme_pw = client.post(
+        "/auth/login",
+        json={"email": email, "password": valid_pw},
+    )
+    assert try_acme_pw.status_code == 401
+    # First entry is dummy None (locked acme skipped), second is globex's hash.
+    assert seen_hashes[0] is None
+    assert len(seen_hashes) == 2
+
+    try_globex_pw = client.post(
+        "/auth/login",
+        json={"email": email, "password": globex_pw},
+    )
+    assert try_globex_pw.status_code == 200
+    assert try_globex_pw.json()["user"]["tenant_slug"] == "globex"
+

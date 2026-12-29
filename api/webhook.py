@@ -584,10 +584,17 @@ async def intercom_webhook_for_tenant(tenant_slug: str, request: Request):
     except InvalidTenantSlugError:
         raise HTTPException(status_code=404, detail="Tenant not found")
 
-    # Preserve strict subdomain isolation if a host-bound tenant is already active.
-    if settings.BASE_DOMAIN.strip():
+    # Only permit independent path-based tenant selection when SINGLE_HOST_MODE
+    # is explicitly enabled with an empty BASE_DOMAIN. Otherwise require an
+    # already host-bound tenant matching tenant_slug.
+    single_host = bool(settings.SINGLE_HOST_MODE and not settings.BASE_DOMAIN.strip())
+    if not single_host:
         host_tenant = get_current_tenant()
-        if host_tenant is not None and host_tenant.slug != validated_slug:
+        if (
+            host_tenant is None
+            or not host_tenant.tenant_id
+            or host_tenant.slug != validated_slug
+        ):
             raise HTTPException(status_code=404, detail="Tenant not found")
 
     tenant = get_tenant_by_slug(validated_slug)

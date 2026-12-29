@@ -1,9 +1,19 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import App from "@/App";
-import { clearAuthState, setCsrfToken } from "@/lib/auth";
+import { useDrafts } from "@/hooks/useWorkspace";
+import { clearAuthState, getCsrfToken, setCsrfToken } from "@/lib/auth";
+import { draftKey } from "@/lib/workspace";
 import Login from "@/pages/Login";
 import Onboarding from "@/pages/Onboarding";
+import ResetPassword from "@/pages/ResetPassword";
 import Settings from "@/pages/Settings";
 import Signup from "@/pages/Signup";
 
@@ -16,10 +26,12 @@ function mockJsonResponse(body, status = 200) {
 }
 
 class MockEventSource {
+  static instances = [];
   constructor(url, options) {
     this.url = url;
     this.options = options;
     this.closed = false;
+    MockEventSource.instances.push(this);
   }
   close() {
     this.closed = true;
@@ -36,6 +48,7 @@ beforeEach(() => {
   clearAuthState();
   localStorage.clear();
   sessionStorage.clear();
+  MockEventSource.instances = [];
   window.history.replaceState(null, "", "/");
   window.location.hash = "";
   vi.stubGlobal("EventSource", MockEventSource);
@@ -382,5 +395,418 @@ describe("Single-host workspace mode UI flows", () => {
     expect(
       screen.queryByLabelText(/Workspace slug/i),
     ).not.toBeInTheDocument();
+  });
+
+  it("isolates sessionStorage drafts by tenantId on the same origin", () => {
+    const ticket42 = { ticket_id: "42", environment: "live" };
+
+    const { result, rerender } = renderHook(
+      ({ tenantId }) => useDrafts(tenantId),
+      { initialProps: { tenantId: "ten_acme" } },
+    );
+
+    const acmeKey = draftKey(ticket42, "ten_acme");
+    const globexKey = draftKey(ticket42, "ten_globex");
+    expect(acmeKey).not.toBe(globexKey);
+
+    act(() => {
+      result.current.updateDraft(acmeKey, "Confidential Acme draft for #42");
+    });
+    expect(result.current.drafts[acmeKey]).toBe(
+      "Confidential Acme draft for #42",
+    );
+    expect(sessionStorage.getItem("nexus.drafts.v1:ten_acme")).toContain(
+      "Confidential Acme draft for #42",
+    );
+
+    // Switching to Tenant B must NOT expose Tenant A's draft for ticket 42.
+    rerender({ tenantId: "ten_globex" });
+    expect(result.current.drafts[acmeKey]).toBeUndefined();
+    expect(result.current.drafts[globexKey]).toBeUndefined();
+    expect(sessionStorage.getItem("nexus.drafts.v1:ten_globex") || "{}").not.toContain(
+      "Confidential Acme draft",
+    );
+
+    act(() => {
+      result.current.updateDraft(globexKey, "Globex draft for #42");
+    });
+
+    // Switching back to Tenant A restores Tenant A's draft only.
+    rerender({ tenantId: "ten_acme" });
+    expect(result.current.drafts[acmeKey]).toBe(
+      "Confidential Acme draft for #42",
+    );
+    expect(result.current.drafts[globexKey]).toBeUndefined();
+  });
+
+  it("resets open tab dashboard and closes old SSE stream on cross-tab storage sync", async () => {
+    let activeTenant = "acme";
+
+    const fetchMock = vi.fn(async (url) => {
+      if (url === "/tenant/config") {
+        if (activeTenant === "acme") {
+          return mockJsonResponse({
+            host_role: "tenant",
+            host_kind: "tenant",
+            single_host_mode: true,
+            multi_tenant: true,
+            production_mode: true,
+            demo_mode: false,
+            base_domain: "",
+            tenant: {
+              id: "ten_acme",
+              slug: "acme",
+              display_name: "Acme Single-Host",
+              webhook_url: "https://nexus.vercel.app/webhook/intercom/acme",
+            },
+          });
+        }
+        return mockJsonResponse({
+          host_role: "tenant",
+          host_kind: "tenant",
+          single_host_mode: true,
+          multi_tenant: true,
+          production_mode: true,
+          demo_mode: false,
+          base_domain: "",
+          tenant: {
+            id: "ten_globex",
+            slug: "globex",
+            display_name: "Globex Single-Host",
+            webhook_url: "https://nexus.vercel.app/webhook/intercom/globex",
+          },
+        });
+      }
+      if (url === "/auth/me") {
+        if (activeTenant === "acme") {
+          return mockJsonResponse({
+            id: "usr_a",
+            email: "alice@acme.test",
+            role: "owner",
+            tenant_id: "ten_acme",
+            tenant_slug: "acme",
+            csrf_token: "csrf-acme",
+          });
+        }
+        return mockJsonResponse({
+          id: "usr_b",
+          email: "bob@globex.test",
+          role: "owner",
+          tenant_id: "ten_globex",
+          tenant_slug: "globex",
+          csrf_token: "csrf-globex",
+        });
+      }
+      if (url === "/history?limit=100") return mockJsonResponse([]);
+      if (url === "/tickets/config") {
+        return mockJsonResponse({
+          mode: "live",
+          simulated_actions: false,
+          slack_channel: "#alerts",
+        });
+      }
+      return mockJsonResponse({}, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    await screen.findByTestId("tenant-display-name");
+    expect(screen.getByTestId("tenant-display-name")).toHaveTextContent(
+      "Acme Single-Host",
+    );
+    expect(MockEventSource.instances).toHaveLength(1);
+    const firstStream = MockEventSource.instances[0];
+    expect(firstStream.closed).toBe(false);
+
+    // Simulate another tab switching session to Globex.
+    activeTenant = "globex";
+    await act(async () => {
+      window.dispatchEvent(
+        new StorageEvent("storage", {
+          key: "nexus.session_sync",
+          newValue: JSON.stringify({ tenant_id: "ten_globex", ts: Date.now() }),
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(firstStream.closed).toBe(true);
+      expect(screen.getByTestId("tenant-display-name")).toHaveTextContent(
+        "Globex Single-Host",
+      );
+    });
+    expect(MockEventSource.instances.length).toBeGreaterThanOrEqual(2);
+    expect(MockEventSource.instances[MockEventSource.instances.length - 1].closed).toBe(
+      false,
+    );
+  });
+
+  it("handles mfa_required step-up in Login.jsx without entering dashboard prematurely", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          status: "mfa_required",
+          mfa_required: true,
+          mfa_challenge_token: "mfa_tok_abc123",
+          expires_in_seconds: 300,
+        }),
+      )
+      .mockResolvedValueOnce(
+        mockJsonResponse({
+          status: "authenticated",
+          mfa_method: "totp",
+          user: {
+            id: "usr_mfa",
+            email: "mfa@acme.test",
+            role: "owner",
+            tenant_id: "ten_acme",
+            tenant_slug: "acme",
+          },
+          csrf_token: "csrf-after-mfa-999",
+        }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+    const onLoginSuccess = vi.fn();
+
+    render(
+      <Login
+        tenantConfig={{
+          host_role: "single_host",
+          single_host_mode: true,
+          signup_enabled: true,
+          base_domain: "",
+          tenant: null,
+        }}
+        onLoginSuccess={onLoginSuccess}
+        onNavigate={vi.fn()}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText("Email"), {
+      target: { value: "mfa@acme.test" },
+    });
+    fireEvent.change(screen.getByLabelText("Password"), {
+      target: { value: "StrongMfaPass!2026" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
+
+    // MFA step renders and onLoginSuccess MUST NOT have been called yet.
+    await screen.findByRole("heading", { name: "Two-factor verification" });
+    expect(onLoginSuccess).not.toHaveBeenCalled();
+
+    fireEvent.change(screen.getByLabelText("Authentication code"), {
+      target: { value: "123456" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Verify & sign in/i }));
+
+    await waitFor(() => {
+      expect(onLoginSuccess).toHaveBeenCalledTimes(1);
+    });
+    expect(fetchMock.mock.calls[1][0]).toBe("/auth/mfa/verify");
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({
+      mfa_challenge_token: "mfa_tok_abc123",
+      code: "123456",
+    });
+    expect(getCsrfToken()).toBe("csrf-after-mfa-999");
+  });
+
+  it("discards stale out-of-order refreshTenantConfig response from an earlier session", async () => {
+    window.history.replaceState(null, "", "/settings");
+    let resolveStaleConfig;
+    let configCall = 0;
+
+    const acmeConfig = {
+      host_role: "tenant",
+      host_kind: "tenant",
+      single_host_mode: true,
+      multi_tenant: true,
+      production_mode: true,
+      demo_mode: false,
+      base_domain: "",
+      tenant: {
+        id: "ten_acme",
+        slug: "acme",
+        display_name: "Acme Stale Tenant",
+        webhook_url: "https://nexus.vercel.app/webhook/intercom/acme",
+      },
+    };
+    const anonConfig = {
+      host_role: "single_host",
+      host_kind: "single_host",
+      single_host_mode: true,
+      multi_tenant: true,
+      production_mode: true,
+      demo_mode: false,
+      base_domain: "",
+      tenant: null,
+    };
+
+    const fetchMock = vi.fn((url, opts = {}) => {
+      if (url === "/tenant/config") {
+        configCall += 1;
+        if (configCall === 1) {
+          return Promise.resolve(mockJsonResponse(acmeConfig));
+        }
+        if (configCall === 2) {
+          // Delayed refresh triggered from Settings before logout.
+          return new Promise((resolve) => {
+            resolveStaleConfig = () => resolve(mockJsonResponse(acmeConfig));
+          });
+        }
+        // Newer refresh triggered by logout resolves immediately.
+        return Promise.resolve(mockJsonResponse(anonConfig));
+      }
+      if (url === "/auth/me") {
+        return Promise.resolve(
+          mockJsonResponse({
+            id: "usr_a",
+            email: "alice@acme.test",
+            role: "owner",
+            tenant_id: "ten_acme",
+            tenant_slug: "acme",
+            csrf_token: "csrf-stale-test",
+          }),
+        );
+      }
+      if (url === "/onboarding/status") {
+        return Promise.resolve(
+          mockJsonResponse({
+            tenant_id: "ten_acme",
+            tenant_slug: "acme",
+            settings: {},
+            providers: [],
+            ready_for_pipeline: false,
+          }),
+        );
+      }
+      if (url === "/tenant/custom-domain" && (!opts.method || opts.method === "GET")) {
+        return Promise.resolve(
+          mockJsonResponse({
+            custom_domain: null,
+            custom_domain_verified: false,
+            txt_record_name: null,
+            txt_record_value: null,
+            cname_target: null,
+            instructions: null,
+          }),
+        );
+      }
+      if (url === "/tenant/custom-domain" && opts.method === "PUT") {
+        return Promise.resolve(
+          mockJsonResponse({
+            status: "pending_verification",
+            custom_domain: "support.acme.test",
+            custom_domain_verified: false,
+            txt_record_name: "_nexus-verify.support.acme.test",
+            txt_record_value: "nexus-verify=123",
+            cname_target: null,
+            instructions: null,
+          }),
+        );
+      }
+      if (url === "/auth/logout" && opts.method === "POST") {
+        return Promise.resolve(mockJsonResponse({ status: "logged_out" }));
+      }
+      return Promise.resolve(mockJsonResponse({}, 404));
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<App />);
+    const domainInput = await screen.findByLabelText("Custom hostname");
+
+    // Trigger a Settings save which calls refreshTenantConfig() (configCall === 2, held pending).
+    fireEvent.change(domainInput, { target: { value: "support.acme.test" } });
+    fireEvent.click(screen.getByRole("button", { name: "Save domain" }));
+    await waitFor(() => {
+      expect(typeof resolveStaleConfig).toBe("function");
+    });
+
+    // Sign out before the delayed config refresh resolves (configCall === 3 resolves anonConfig).
+    fireEvent.click(screen.getByRole("button", { name: /Sign out/i }));
+    await screen.findByRole("heading", { name: "Sign in to NEXUS" });
+
+    // Now resolve the stale Tenant A /tenant/config response out of order.
+    await act(async () => {
+      resolveStaleConfig();
+      await Promise.resolve();
+    });
+
+    // Stale Tenant A branding must NOT overwrite post-logout state.
+    expect(
+      screen.getByRole("heading", { name: "Sign in to NEXUS" }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/Acme Stale Tenant/i)).not.toBeInTheDocument();
+  });
+
+  it("shows manual-copy hint when clipboard API is unavailable and keeps ResetPassword slug editable when signed in", async () => {
+    const originalClipboard = navigator.clipboard;
+    Object.defineProperty(navigator, "clipboard", {
+      value: undefined,
+      configurable: true,
+    });
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url) => {
+        if (url === "/onboarding/status") {
+          return mockJsonResponse({
+            tenant_id: "ten_acme",
+            tenant_slug: "acme",
+            settings: {},
+            providers: [],
+            ready_for_pipeline: false,
+          });
+        }
+        return mockJsonResponse({}, 404);
+      }),
+    );
+
+    const { unmount } = render(
+      <Onboarding
+        tenantConfig={{
+          host_role: "tenant",
+          single_host_mode: true,
+          tenant: {
+            id: "ten_acme",
+            slug: "acme",
+            display_name: "Acme",
+            webhook_url: "https://nexus.vercel.app/webhook/intercom/acme",
+          },
+        }}
+        user={{ email: "owner@acme.test", tenant_slug: "acme" }}
+        onNavigate={vi.fn()}
+        onLogout={vi.fn()}
+      />,
+    );
+
+    await screen.findByLabelText("Intercom webhook URL");
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    expect(screen.queryByRole("button", { name: "Copied" })).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/Clipboard unavailable/i),
+    ).toBeInTheDocument();
+    unmount();
+
+    Object.defineProperty(navigator, "clipboard", {
+      value: originalClipboard,
+      configurable: true,
+    });
+
+    // ResetPassword keeps workspace slug input visible and pre-filled even when signed in.
+    render(
+      <ResetPassword
+        tenantConfig={{
+          host_role: "tenant",
+          single_host_mode: true,
+          tenant: { id: "ten_acme", slug: "acme", display_name: "Acme" },
+        }}
+        onNavigate={vi.fn()}
+      />,
+    );
+
+    const slugInput = screen.getByLabelText("Workspace slug (optional)");
+    expect(slugInput).toBeInTheDocument();
+    expect(slugInput).toHaveValue("acme");
   });
 });

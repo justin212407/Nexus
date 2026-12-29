@@ -65,30 +65,74 @@ export function useWorkspace() {
   };
 }
 
-const STORAGE_KEY = "nexus.review-drafts.v1";
-export function useDrafts() {
-  const [drafts, setDrafts] = useState(() => {
-    try {
-      const value = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "{}");
-      return value && typeof value === "object" && !Array.isArray(value)
-        ? value
-        : {};
-    } catch {
-      return {};
-    }
-  });
+const STORAGE_KEY_PREFIX = "nexus.drafts.v1";
+
+export function draftsStorageKey(tenantId) {
+  return `${STORAGE_KEY_PREFIX}:${tenantId || "anon"}`;
+}
+
+export function clearTenantDrafts(tenantId) {
+  try {
+    sessionStorage.removeItem(draftsStorageKey(tenantId));
+  } catch {
+    /* Ignore storage errors in restricted environments. */
+  }
+}
+
+function readDraftsFromStorage(storageKey) {
+  try {
+    const value = JSON.parse(sessionStorage.getItem(storageKey) || "{}");
+    return value && typeof value === "object" && !Array.isArray(value)
+      ? value
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+export function useDrafts(tenantId = null) {
+  const storageKey = draftsStorageKey(tenantId);
+  const [state, setState] = useState(() => ({
+    key: storageKey,
+    drafts: readDraftsFromStorage(storageKey),
+  }));
   const [persistent, setPersistent] = useState(true);
+
+  if (state.key !== storageKey) {
+    setState({
+      key: storageKey,
+      drafts: readDraftsFromStorage(storageKey),
+    });
+  }
+
   useEffect(() => {
+    if (state.key !== storageKey) return;
     try {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(drafts));
+      sessionStorage.setItem(storageKey, JSON.stringify(state.drafts));
       setPersistent(true);
     } catch {
       setPersistent(false);
     }
-  }, [drafts]);
+  }, [storageKey, state]);
+
   const updateDraft = useCallback(
-    (key, value) => setDrafts((previous) => ({ ...previous, [key]: value })),
-    [],
+    (key, value) =>
+      setState((previous) => {
+        const base =
+          previous.key === storageKey
+            ? previous.drafts
+            : readDraftsFromStorage(storageKey);
+        return {
+          key: storageKey,
+          drafts: { ...base, [key]: value },
+        };
+      }),
+    [storageKey],
   );
-  return { drafts, updateDraft, persistent };
+
+  return {
+    drafts: state.key === storageKey ? state.drafts : {},
+    updateDraft,
+    persistent,
+  };
 }

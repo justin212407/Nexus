@@ -707,7 +707,21 @@ async def login(payload: LoginRequest, request: Request):
 
         matched_active = []
         matched_suspended = False
+        locked_candidates = []
+        failed_candidates = []
+        locked_retry_after = 0
         for candidate in candidates:
+            is_locked, retry_after = auth_rate_limiter.check_login_lockout(
+                candidate["tenant_id"],
+                normalized_email,
+            )
+            if is_locked:
+                # Keep constant-time Argon2id work without verifying a locked account.
+                verify_password(None, payload.password)
+                locked_candidates.append(candidate)
+                locked_retry_after = max(locked_retry_after, retry_after)
+                continue
+
             if verify_password(candidate["password_hash"], payload.password):
                 if (
                     candidate["email_verified_at"] is not None
@@ -716,14 +730,24 @@ async def login(payload: LoginRequest, request: Request):
                     matched_active.append(candidate)
                 elif candidate["tenant_status"] == "suspended":
                     matched_suspended = True
+                else:
+                    failed_candidates.append(candidate)
+            else:
+                failed_candidates.append(candidate)
 
         if len(matched_active) == 0:
             if matched_suspended:
                 raise HTTPException(status_code=403, detail="Tenant suspended")
+            if len(locked_candidates) == len(candidates):
+                raise HTTPException(
+                    status_code=429,
+                    detail="Too many failed login attempts. Please try again later.",
+                    headers={"Retry-After": str(locked_retry_after or 60)},
+                )
             auth_rate_limiter.record_login_failure("__single_host__", normalized_email)
-            if len(candidates) == 1:
+            for failed in failed_candidates:
                 auth_rate_limiter.record_login_failure(
-                    candidates[0]["tenant_id"],
+                    failed["tenant_id"],
                     normalized_email,
                 )
             record_audit_event(
@@ -744,17 +768,6 @@ async def login(payload: LoginRequest, request: Request):
             )
 
         selected = matched_active[0]
-        locked, retry_after = auth_rate_limiter.check_login_lockout(
-            selected["tenant_id"],
-            normalized_email,
-        )
-        if locked:
-            raise HTTPException(
-                status_code=429,
-                detail="Too many failed login attempts. Please try again later.",
-                headers={"Retry-After": str(retry_after)},
-            )
-
         tenant = get_tenant_by_id(selected["tenant_id"])
         if tenant is None or tenant.status == "deleted":
             raise HTTPException(status_code=404, detail="Tenant not found")

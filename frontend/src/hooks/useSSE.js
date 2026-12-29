@@ -19,7 +19,11 @@ export function useSSE(url) {
         /* Ignore malformed transport frames. */
       }
     };
-    return () => source.close();
+    return () => {
+      source.close();
+      setConnected(false);
+      setEvents([]);
+    };
   }, [url]);
   return { events, connected, connectionEpoch };
 }

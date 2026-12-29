@@ -97,7 +97,7 @@ export default function Onboarding({
 
   const [busyAction, setBusyAction] = useState(null);
   const [stepFeedback, setStepFeedback] = useState({});
-  const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [webhookCopyState, setWebhookCopyState] = useState(null);
 
   const isSingleHost = Boolean(tenantConfig?.single_host_mode);
   const tenantSlug =
@@ -111,12 +111,16 @@ export default function Onboarding({
 
   const handleCopyWebhookUrl = async () => {
     if (!singleHostWebhookUrl) return;
+    if (!navigator.clipboard?.writeText) {
+      setWebhookCopyState("manual");
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(singleHostWebhookUrl);
-      setCopiedWebhook(true);
-      setTimeout(() => setCopiedWebhook(false), 1500);
+      await navigator.clipboard.writeText(singleHostWebhookUrl);
+      setWebhookCopyState("copied");
+      setTimeout(() => setWebhookCopyState(null), 1500);
     } catch {
-      /* Clipboard may be unavailable in headless environments. */
+      setWebhookCopyState("manual");
     }
   };
 
@@ -366,9 +370,14 @@ export default function Onboarding({
                     onClick={handleCopyWebhookUrl}
                   >
                     <Copy className="size-3.5" />
-                    {copiedWebhook ? "Copied" : "Copy"}
+                    {webhookCopyState === "copied" ? "Copied" : "Copy"}
                   </Button>
                 </div>
+                {webhookCopyState === "manual" && (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    Clipboard unavailable. Select and copy the URL above manually.
+                  </p>
+                )}
               </div>
             </div>
           </div>

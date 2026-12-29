@@ -1,7 +1,7 @@
 import React, { useRef, useState } from "react";
-import { Lock, TriangleAlert } from "lucide-react";
+import { ArrowLeft, KeyRound, Lock, ShieldCheck, TriangleAlert } from "lucide-react";
 import { AuthShell } from "@/components/PageShell";
-import { loginUser } from "@/lib/auth";
+import { loginUser, verifyMfaChallenge } from "@/lib/auth";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -32,6 +32,10 @@ export default function Login({
     isSingleHost ? readQuerySlug() : "",
   );
   const [slugRequired, setSlugRequired] = useState(false);
+  const [mfaChallengeToken, setMfaChallengeToken] = useState(null);
+  const [mfaMode, setMfaMode] = useState("totp");
+  const [mfaCode, setMfaCode] = useState("");
+  const [mfaRecoveryCode, setMfaRecoveryCode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState(null);
   const slugInputRef = useRef(null);
@@ -54,6 +58,13 @@ export default function Login({
       });
       setPassword("");
       setSlugRequired(false);
+      if (result?.mfa_required && result?.mfa_challenge_token) {
+        setMfaChallengeToken(result.mfa_challenge_token);
+        setMfaMode("totp");
+        setMfaCode("");
+        setMfaRecoveryCode("");
+        return;
+      }
       onLoginSuccess?.(result);
     } catch (err) {
       if (isSingleHost && err.status === 409) {
@@ -70,6 +81,134 @@ export default function Login({
       setSubmitting(false);
     }
   };
+
+  const handleMfaSubmit = async (event) => {
+    event.preventDefault();
+    setError(null);
+
+    if (mfaMode === "totp" && !mfaCode.trim()) {
+      setError("Enter the 6-digit code from your authenticator app.");
+      return;
+    }
+    if (mfaMode === "recovery" && !mfaRecoveryCode.trim()) {
+      setError("Enter one of your single-use recovery codes.");
+      return;
+    }
+
+    setSubmitting(true);
+    try {
+      const verified = await verifyMfaChallenge({
+        mfa_challenge_token: mfaChallengeToken,
+        code: mfaMode === "totp" ? mfaCode.trim() : undefined,
+        recovery_code:
+          mfaMode === "recovery" ? mfaRecoveryCode.trim() : undefined,
+      });
+      setMfaChallengeToken(null);
+      setMfaCode("");
+      setMfaRecoveryCode("");
+      onLoginSuccess?.(verified);
+    } catch (err) {
+      setError(err.message || "Invalid authentication code");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const resetMfaStep = () => {
+    setMfaChallengeToken(null);
+    setMfaMode("totp");
+    setMfaCode("");
+    setMfaRecoveryCode("");
+    setError(null);
+  };
+
+  if (mfaChallengeToken) {
+    return (
+      <AuthShell
+        title="Two-factor verification"
+        subtitle="Enter the 6-digit code from your authenticator app or use a recovery code to finish signing in."
+        tenant={tenant}
+        topRight={
+          <Button variant="ghost" size="sm" onClick={resetMfaStep}>
+            <ArrowLeft className="size-3.5" />
+            Back
+          </Button>
+        }
+        footer={
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setMfaMode((prev) => (prev === "totp" ? "recovery" : "totp"));
+            }}
+            className="font-medium text-primary hover:underline"
+          >
+            {mfaMode === "totp"
+              ? "Use a recovery code instead"
+              : "Use authenticator app code instead"}
+          </button>
+        }
+      >
+        <form onSubmit={handleMfaSubmit} className="space-y-4" noValidate>
+          {error && (
+            <div
+              role="alert"
+              className="flex items-start gap-2 rounded-lg border border-destructive/25 bg-destructive/10 px-3.5 py-2.5 text-xs text-destructive"
+            >
+              <TriangleAlert className="mt-0.5 size-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          )}
+
+          {mfaMode === "totp" ? (
+            <div className="space-y-1.5">
+              <Label htmlFor="login-mfa-code">Authentication code</Label>
+              <Input
+                id="login-mfa-code"
+                name="code"
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                maxLength={6}
+                placeholder="123456"
+                className="font-mono tracking-widest"
+                value={mfaCode}
+                onChange={(event) => setMfaCode(event.target.value)}
+              />
+            </div>
+          ) : (
+            <div className="space-y-1.5">
+              <Label htmlFor="login-mfa-recovery">Recovery code</Label>
+              <Input
+                id="login-mfa-recovery"
+                name="recovery_code"
+                type="text"
+                autoComplete="off"
+                placeholder="XXXX-XXXX"
+                className="font-mono uppercase"
+                value={mfaRecoveryCode}
+                onChange={(event) => setMfaRecoveryCode(event.target.value)}
+              />
+            </div>
+          )}
+
+          <Button
+            type="submit"
+            size="lg"
+            className="w-full"
+            disabled={submitting}
+          >
+            {mfaMode === "totp" ? (
+              <ShieldCheck className="size-4" />
+            ) : (
+              <KeyRound className="size-4" />
+            )}
+            {submitting ? "Verifying…" : "Verify & sign in"}
+          </Button>
+        </form>
+      </AuthShell>
+    );
+  }
 
   const title = tenant?.display_name
     ? `Sign in to ${tenant.display_name}`

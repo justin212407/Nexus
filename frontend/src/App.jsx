@@ -24,7 +24,7 @@ import AgentStatus from "./components/AgentStatus";
 import Insights from "./components/Insights";
 import DemoLab from "./components/DemoLab";
 import { useIsMobile } from "./hooks/use-mobile";
-import { useDrafts, useWorkspace } from "./hooks/useWorkspace";
+import { clearTenantDrafts, useDrafts, useWorkspace } from "./hooks/useWorkspace";
 import {
   clearAuthState,
   fetchAdminMe,
@@ -87,6 +87,19 @@ const SCENARIOS = [
   ["stripe_outage", "Stripe Outage"],
 ];
 
+const SESSION_SYNC_KEY = "nexus.session_sync";
+
+function emitSessionSync(tenantId) {
+  try {
+    localStorage.setItem(
+      SESSION_SYNC_KEY,
+      JSON.stringify({ tenant_id: tenantId || null, ts: Date.now() }),
+    );
+  } catch {
+    /* Ignore storage errors in restricted environments. */
+  }
+}
+
 const FALLBACK_TENANT_CONFIG = {
   host_role: "local",
   single_host_mode: false,
@@ -115,6 +128,9 @@ export default function App() {
   const [adminUser, setAdminUser] = useState(null);
   const [bootstrapping, setBootstrapping] = useState(true);
   const [authNotice, setAuthNotice] = useState(null);
+  const configGenRef = useRef(0);
+  const userRef = useRef(null);
+  userRef.current = user;
 
   const navigatePath = useCallback((nextPath, { replace = false } = {}) => {
     const target = nextPath || "/";
@@ -136,8 +152,10 @@ export default function App() {
   }, []);
 
   const refreshTenantConfig = useCallback(async () => {
+    const gen = ++configGenRef.current;
     try {
       const cfg = await fetchTenantConfig();
+      if (gen !== configGenRef.current) return null;
       setTenantConfig(cfg);
       return cfg;
     } catch {
@@ -148,6 +166,7 @@ export default function App() {
   useEffect(() => {
     let active = true;
     async function bootstrap() {
+      const gen = ++configGenRef.current;
       setBootstrapping(true);
       let cfg = FALLBACK_TENANT_CONFIG;
       try {
@@ -155,7 +174,7 @@ export default function App() {
       } catch {
         cfg = FALLBACK_TENANT_CONFIG;
       }
-      if (!active) return;
+      if (!active || gen !== configGenRef.current) return;
       setTenantConfig(cfg);
 
       const currentPath = readPathname();
@@ -167,9 +186,9 @@ export default function App() {
       if (isAdminRoute) {
         try {
           const me = await fetchAdminMe();
-          if (active) setAdminUser(me);
+          if (active && gen === configGenRef.current) setAdminUser(me);
         } catch {
-          if (active) setAdminUser(null);
+          if (active && gen === configGenRef.current) setAdminUser(null);
         }
       } else if (
         cfg.single_host_mode ||
@@ -178,13 +197,13 @@ export default function App() {
       ) {
         try {
           const me = await fetchAuthMe();
-          if (active) setUser(me);
+          if (active && gen === configGenRef.current) setUser(me);
         } catch {
-          if (active) setUser(null);
+          if (active && gen === configGenRef.current) setUser(null);
         }
       }
 
-      if (active) setBootstrapping(false);
+      if (active && gen === configGenRef.current) setBootstrapping(false);
     }
 
     bootstrap();
@@ -214,6 +233,69 @@ export default function App() {
     }
   }, [bootstrapping, isLocalAdminPath, adminUser]);
 
+  // Synchronize login/logout/workspace switches across open browser tabs on the same origin.
+  useEffect(() => {
+    const handleStorage = async (event) => {
+      if (event.key !== SESSION_SYNC_KEY) return;
+      let syncedTenantId = null;
+      if (event.newValue) {
+        try {
+          const parsed = JSON.parse(event.newValue);
+          syncedTenantId = parsed?.tenant_id || null;
+        } catch {
+          syncedTenantId = null;
+        }
+      }
+
+      const previousTenantId = userRef.current?.tenant_id || null;
+      if (syncedTenantId === previousTenantId && syncedTenantId !== null) {
+        return;
+      }
+
+      const gen = ++configGenRef.current;
+      if (previousTenantId) {
+        clearTenantDrafts(previousTenantId);
+      }
+      clearAuthState();
+      setUser(null);
+
+      let cfg = null;
+      try {
+        cfg = await fetchTenantConfig();
+      } catch {
+        cfg = null;
+      }
+      if (gen !== configGenRef.current) return;
+      if (cfg) {
+        setTenantConfig(cfg);
+      }
+
+      try {
+        const me = await fetchAuthMe();
+        if (gen !== configGenRef.current) return;
+        setUser(me);
+        setAuthNotice(null);
+      } catch {
+        if (gen !== configGenRef.current) return;
+        setUser(null);
+        const current = readPathname();
+        if (
+          !isAuthPublicPath(current) &&
+          !isLegalPublicPath(current) &&
+          (current === "/onboarding" ||
+            current === "/settings" ||
+            (!cfg?.single_host_mode && cfg?.host_role === "tenant"))
+        ) {
+          setAuthNotice("Your session changed in another tab. Please sign in again.");
+          navigatePath("/login", { replace: true });
+        }
+      }
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [navigatePath]);
+
   // Register global 401 handler without redirect loops.
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -226,8 +308,14 @@ export default function App() {
         return;
       }
 
+      const previousTenantId = userRef.current?.tenant_id || null;
+      if (previousTenantId) {
+        clearTenantDrafts(previousTenantId);
+      }
+      configGenRef.current += 1;
       setUser(null);
       if (isSingleHost) {
+        emitSessionSync(null);
         refreshTenantConfig();
       }
       if (
@@ -286,9 +374,16 @@ export default function App() {
       if (result?.csrf_token) {
         setCsrfToken(result.csrf_token);
       }
-      setUser(result?.user || result || null);
+      const nextUser = result?.user || result || null;
+      const previousTenantId = userRef.current?.tenant_id || null;
+      if (previousTenantId && previousTenantId !== nextUser?.tenant_id) {
+        clearTenantDrafts(previousTenantId);
+      }
+      configGenRef.current += 1;
+      setUser(nextUser);
       setAuthNotice(null);
       if (tenantConfig?.single_host_mode) {
+        emitSessionSync(nextUser?.tenant_id || null);
         await refreshTenantConfig();
       }
       navigatePath("/");
@@ -297,13 +392,19 @@ export default function App() {
   );
 
   const handleLogout = useCallback(async () => {
+    const previousTenantId = userRef.current?.tenant_id || null;
     try {
       await logoutUser();
     } catch {
       clearAuthState();
     }
+    if (previousTenantId) {
+      clearTenantDrafts(previousTenantId);
+    }
+    configGenRef.current += 1;
     setUser(null);
     if (tenantConfig?.single_host_mode) {
+      emitSessionSync(null);
       await refreshTenantConfig();
     }
     setAuthNotice("You have signed out.");
@@ -437,6 +538,7 @@ export default function App() {
     if (user) {
       return (
         <DashboardWorkspace
+          key={user.tenant_id || "anon"}
           tenantConfig={tenantConfig}
           user={user}
           onNavigatePath={navigatePath}
@@ -523,6 +625,7 @@ export default function App() {
     }
     return (
       <DashboardWorkspace
+        key={user?.tenant_id || "anon"}
         tenantConfig={tenantConfig}
         user={user}
         onNavigatePath={navigatePath}
@@ -582,6 +685,7 @@ export default function App() {
 
   return (
     <DashboardWorkspace
+      key={user?.tenant_id || tenantConfig?.tenant?.id || "anon"}
       tenantConfig={tenantConfig}
       user={user}
       onNavigatePath={navigatePath}
@@ -591,6 +695,7 @@ export default function App() {
 }
 
 function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
+  const activeTenantId = user?.tenant_id || tenantConfig?.tenant?.id || null;
   const workspace = useWorkspace();
   const {
     tickets,
@@ -602,7 +707,7 @@ function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
     events,
     updatedAt,
   } = workspace;
-  const { drafts, updateDraft, persistent } = useDrafts();
+  const { drafts, updateDraft, persistent } = useDrafts(activeTenantId);
   const isMobile = useIsMobile();
   const [view, setView] = useState(readView);
   const [selectedId, setSelectedId] = useState(null);
@@ -726,7 +831,9 @@ function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
     }
   };
   const draft = selected
-    ? (drafts[draftKey(selected.environment || "legacy", selected)] ??
+    ? (drafts[
+        draftKey(selected.environment || "legacy", selected, activeTenantId)
+      ] ??
       selected.brief?.draft_customer_response ??
       "")
     : "";
@@ -766,7 +873,7 @@ function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
         response={draft}
         onResponse={(value) =>
           updateDraft(
-            draftKey(selected.environment || "legacy", selected),
+            draftKey(selected.environment || "legacy", selected, activeTenantId),
             value,
           )
         }

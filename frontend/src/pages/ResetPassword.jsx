@@ -28,7 +28,7 @@ export default function ResetPassword({ tenantConfig, onNavigate }) {
 
   // Request mode state
   const [email, setEmail] = useState("");
-  const [tenantSlug, setTenantSlug] = useState("");
+  const [tenantSlug, setTenantSlug] = useState(() => tenant?.slug || "");
   const [requestSubmitting, setRequestSubmitting] = useState(false);
   const [requestSent, setRequestSent] = useState(null);
 
@@ -188,7 +188,7 @@ export default function ResetPassword({ tenantConfig, onNavigate }) {
                 onChange={(event) => setEmail(event.target.value)}
               />
             </div>
-            {isSingleHost && !tenant?.slug && (
+            {isSingleHost && (
               <div className="space-y-1.5">
                 <Label htmlFor="reset-tenant-slug">
                   Workspace slug (optional)

@@ -135,8 +135,17 @@ export function escalationText(ticket) {
   const b = ticket.brief;
   return `${ticketCode(ticket)} · ${ticketTitle(ticket)}\n\nCustomer: ${ticket.customer_email || "Unavailable"}\nSeverity: ${b.severity}\nService: ${b.affected_service}\n\n${b.engineer_summary}\n\nRecommended next step\n${b.recommended_action}\n\nAnalysis narrative\n${(b.causal_chain || []).map((s) => "• " + s).join("\n")}${b.linear_issue_id ? "\n\nRelated issue: " + b.linear_issue_id : ""}`;
 }
-export function draftKey(mode, ticket) {
-  return `${mode}:${ticket.ticket_id}`;
+export function draftKey(modeOrTicket, ticketOrTenantId, tenantId) {
+  if (modeOrTicket && typeof modeOrTicket === "object") {
+    const ticket = modeOrTicket;
+    const resolvedTenant = ticketOrTenantId || "anon";
+    const mode = ticket.environment || "legacy";
+    return `${resolvedTenant}:${mode}:${ticket.ticket_id}`;
+  }
+  const mode = modeOrTicket;
+  const ticket = ticketOrTenantId;
+  const resolvedTenant = tenantId || "anon";
+  return `${resolvedTenant}:${mode}:${ticket.ticket_id}`;
 }
 export async function request(url, options = {}) {
   return apiRequest(url, options);

@@ -156,6 +156,29 @@ export async function loginUser({ email, password, tenant_slug }) {
   return data;
 }
 
+export async function verifyMfaChallenge({
+  mfa_challenge_token,
+  code,
+  recovery_code,
+}) {
+  const payload = { mfa_challenge_token };
+  if (code && code.trim()) {
+    payload.code = code.trim();
+  }
+  if (recovery_code && recovery_code.trim()) {
+    payload.recovery_code = recovery_code.trim();
+  }
+  const data = await apiRequest("/auth/mfa/verify", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    skipAuthRedirect: true,
+  });
+  if (data?.csrf_token) {
+    setCsrfToken(data.csrf_token);
+  }
+  return data;
+}
+
 export async function logoutUser() {
   try {
     return await apiRequest("/auth/logout", {

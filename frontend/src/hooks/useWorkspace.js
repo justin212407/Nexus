@@ -66,6 +66,7 @@ export function useWorkspace() {
 }
 
 const STORAGE_KEY_PREFIX = "nexus.drafts.v1";
+const LEGACY_STORAGE_KEY = "nexus.review-drafts.v1";
 
 export function draftsStorageKey(tenantId) {
   return `${STORAGE_KEY_PREFIX}:${tenantId || "anon"}`;
@@ -79,29 +80,57 @@ export function clearTenantDrafts(tenantId) {
   }
 }
 
-function readDraftsFromStorage(storageKey) {
+function readDraftsFromStorage(storageKey, tenantId = null, allowLegacyRecovery = false) {
   try {
-    const value = JSON.parse(sessionStorage.getItem(storageKey) || "{}");
-    return value && typeof value === "object" && !Array.isArray(value)
-      ? value
-      : {};
+    const raw = sessionStorage.getItem(storageKey);
+    if (raw !== null) {
+      const value = JSON.parse(raw || "{}");
+      return value && typeof value === "object" && !Array.isArray(value)
+        ? value
+        : {};
+    }
+
+    // Recover unscoped legacy drafts only on non-shared origins (subdomain/local)
+    // where tenant ownership is established by the origin itself.
+    if (allowLegacyRecovery && tenantId) {
+      const legacyRaw = sessionStorage.getItem(LEGACY_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacyValue = JSON.parse(legacyRaw || "{}");
+        if (
+          legacyValue &&
+          typeof legacyValue === "object" &&
+          !Array.isArray(legacyValue)
+        ) {
+          const migrated = {};
+          const prefix = `${tenantId}:`;
+          for (const [key, val] of Object.entries(legacyValue)) {
+            const scopedKey = key.startsWith(prefix) ? key : `${prefix}${key}`;
+            migrated[scopedKey] = val;
+          }
+          sessionStorage.setItem(storageKey, JSON.stringify(migrated));
+          sessionStorage.removeItem(LEGACY_STORAGE_KEY);
+          return migrated;
+        }
+      }
+    }
+    return {};
   } catch {
     return {};
   }
 }
 
-export function useDrafts(tenantId = null) {
+export function useDrafts(tenantId = null, { allowLegacyRecovery = false } = {}) {
   const storageKey = draftsStorageKey(tenantId);
   const [state, setState] = useState(() => ({
     key: storageKey,
-    drafts: readDraftsFromStorage(storageKey),
+    drafts: readDraftsFromStorage(storageKey, tenantId, allowLegacyRecovery),
   }));
   const [persistent, setPersistent] = useState(true);
 
   if (state.key !== storageKey) {
     setState({
       key: storageKey,
-      drafts: readDraftsFromStorage(storageKey),
+      drafts: readDraftsFromStorage(storageKey, tenantId, allowLegacyRecovery),
     });
   }
 

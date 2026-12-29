@@ -196,8 +196,11 @@ export default function App() {
         cfg.host_role === "local"
       ) {
         try {
-          const me = await fetchAuthMe();
-          if (active && gen === configGenRef.current) setUser(me);
+          const me = await fetchAuthMe({ commitCsrf: false });
+          if (active && gen === configGenRef.current) {
+            if (me?.csrf_token) setCsrfToken(me.csrf_token);
+            setUser(me);
+          }
         } catch {
           if (active && gen === configGenRef.current) setUser(null);
         }
@@ -237,6 +240,11 @@ export default function App() {
   useEffect(() => {
     const handleStorage = async (event) => {
       if (event.key !== SESSION_SYNC_KEY) return;
+      const currentPath = readPathname();
+      if (currentPath === "/admin" || currentPath.startsWith("/admin/")) {
+        return;
+      }
+
       let syncedTenantId = null;
       if (event.newValue) {
         try {
@@ -259,35 +267,53 @@ export default function App() {
       clearAuthState();
       setUser(null);
 
-      let cfg = null;
       try {
-        cfg = await fetchTenantConfig();
-      } catch {
-        cfg = null;
-      }
-      if (gen !== configGenRef.current) return;
-      if (cfg) {
-        setTenantConfig(cfg);
-      }
+        let nextConfig = null;
+        try {
+          nextConfig = await fetchTenantConfig();
+        } catch {
+          nextConfig = null;
+        }
+        if (gen !== configGenRef.current) return;
+        if (nextConfig) {
+          setTenantConfig(nextConfig);
+        } else {
+          setTenantConfig((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  host_role: prev.single_host_mode ? "single_host" : prev.host_role,
+                  tenant: null,
+                  webhook_url: null,
+                }
+              : prev,
+          );
+        }
 
-      try {
-        const me = await fetchAuthMe();
-        if (gen !== configGenRef.current) return;
-        setUser(me);
-        setAuthNotice(null);
-      } catch {
-        if (gen !== configGenRef.current) return;
-        setUser(null);
-        const current = readPathname();
-        if (
-          !isAuthPublicPath(current) &&
-          !isLegalPublicPath(current) &&
-          (current === "/onboarding" ||
-            current === "/settings" ||
-            (!cfg?.single_host_mode && cfg?.host_role === "tenant"))
-        ) {
-          setAuthNotice("Your session changed in another tab. Please sign in again.");
-          navigatePath("/login", { replace: true });
+        try {
+          const me = await fetchAuthMe({ commitCsrf: false });
+          if (gen !== configGenRef.current) return;
+          if (me?.csrf_token) setCsrfToken(me.csrf_token);
+          setUser(me);
+          setAuthNotice(null);
+        } catch {
+          if (gen !== configGenRef.current) return;
+          setUser(null);
+          const current = readPathname();
+          if (
+            !isAuthPublicPath(current) &&
+            !isLegalPublicPath(current) &&
+            (current === "/onboarding" ||
+              current === "/settings" ||
+              (!nextConfig?.single_host_mode && nextConfig?.host_role === "tenant"))
+          ) {
+            setAuthNotice("Your session changed in another tab. Please sign in again.");
+            navigatePath("/login", { replace: true });
+          }
+        }
+      } finally {
+        if (gen === configGenRef.current) {
+          setBootstrapping(false);
         }
       }
     };
@@ -707,7 +733,9 @@ function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
     events,
     updatedAt,
   } = workspace;
-  const { drafts, updateDraft, persistent } = useDrafts(activeTenantId);
+  const { drafts, updateDraft, persistent } = useDrafts(activeTenantId, {
+    allowLegacyRecovery: !tenantConfig?.single_host_mode,
+  });
   const isMobile = useIsMobile();
   const [view, setView] = useState(readView);
   const [selectedId, setSelectedId] = useState(null);

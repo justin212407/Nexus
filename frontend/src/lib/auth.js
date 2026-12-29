@@ -132,9 +132,9 @@ export async function fetchTenantConfig() {
   }
 }
 
-export async function fetchAuthMe() {
+export async function fetchAuthMe({ commitCsrf = true } = {}) {
   const data = await apiRequest("/auth/me", { skipAuthRedirect: true });
-  if (data?.csrf_token) {
+  if (commitCsrf && data?.csrf_token) {
     setCsrfToken(data.csrf_token);
   }
   return data;

@@ -1070,6 +1070,7 @@ async def password_reset_confirm(
 
     if user_email:
         auth_rate_limiter.record_login_success(consumed.tenant_id, user_email)
+        auth_rate_limiter.record_login_success("__single_host__", user_email)
 
     response = JSONResponse(
         status_code=200,

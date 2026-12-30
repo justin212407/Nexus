@@ -21,8 +21,11 @@ function slugifyCompany(name) {
 
 export default function Signup({ tenantConfig, onNavigate }) {
   const baseDomain = tenantConfig?.base_domain || "";
+  const isSingleHost = Boolean(tenantConfig?.single_host_mode);
   const turnstileSiteKey = tenantConfig?.turnstile_site_key || "";
   const signupEnabled = tenantConfig?.signup_enabled !== false;
+  const currentOrigin =
+    typeof window !== "undefined" ? window.location.origin : "";
 
   const [displayName, setDisplayName] = useState("");
   const [slug, setSlug] = useState("");
@@ -155,14 +158,15 @@ export default function Signup({ tenantConfig, onNavigate }) {
     }
   };
 
-  const previewHost = `${slug.trim().toLowerCase() || "your-company"}.${
-    baseDomain || "nexus.local"
-  }`;
+  const normalizedSlugPreview = slug.trim().toLowerCase() || "your-company";
+  const previewHost = `${normalizedSlugPreview}.${baseDomain || "nexus.local"}`;
 
   if (created) {
-    const workspaceHost = baseDomain
-      ? `https://${created.slug}.${baseDomain}`
-      : `/${created.slug}`;
+    const workspaceHost = isSingleHost
+      ? created.workspace_url || currentOrigin || "/"
+      : baseDomain
+        ? `https://${created.slug}.${baseDomain}`
+        : `/${created.slug}`;
 
     return (
       <AuthShell
@@ -236,6 +240,14 @@ export default function Signup({ tenantConfig, onNavigate }) {
             Enter verification token
             <ArrowRight className="size-4" />
           </Button>
+          {isSingleHost && (
+            <Button
+              variant="outline"
+              onClick={() => onNavigate("/login")}
+            >
+              Sign in after verifying
+            </Button>
+          )}
           <Button
             variant="outline"
             onClick={handleResend}
@@ -324,10 +336,21 @@ export default function Signup({ tenantConfig, onNavigate }) {
               }}
             />
             <p className="text-xs text-muted-foreground">
-              Workspace URL:{" "}
-              <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
-                https://{previewHost}
-              </code>
+              {isSingleHost ? (
+                <>
+                  Webhook path:{" "}
+                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
+                    {currentOrigin}/webhook/intercom/{normalizedSlugPreview}
+                  </code>
+                </>
+              ) : (
+                <>
+                  Workspace URL:{" "}
+                  <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
+                    https://{previewHost}
+                  </code>
+                </>
+              )}
             </p>
           </div>
 

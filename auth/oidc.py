@@ -307,11 +307,11 @@ def verify_flow_cookie(
     raw_cookie: str | None,
     *,
     provider_config: OidcProviderConfig,
-    expected_tenant_id: str,
+    expected_tenant_id: str | None = None,
     expected_state: str | None,
     now: float | None = None,
 ) -> OidcFlowState:
-    """Verify HMAC signature, expiration, provider, tenant binding, and state match."""
+    """Verify HMAC signature, expiration, provider, optional tenant binding, and state match."""
     if not raw_cookie or not isinstance(raw_cookie, str):
         raise OidcFlowError("Missing OIDC flow cookie", reason="missing_flow_cookie")
 
@@ -357,7 +357,10 @@ def verify_flow_cookie(
     if not hmac.compare_digest(payload["provider"], provider_config.provider):
         raise OidcFlowError("OIDC provider mismatch", reason="provider_mismatch")
 
-    if not hmac.compare_digest(payload["tenant_id"], expected_tenant_id):
+    if expected_tenant_id is not None and not hmac.compare_digest(
+        payload["tenant_id"],
+        expected_tenant_id,
+    ):
         raise OidcFlowError("OIDC flow cookie does not match this workspace", reason="tenant_mismatch")
 
     if not expected_state or not hmac.compare_digest(payload["state"], expected_state):

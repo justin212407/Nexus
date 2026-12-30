@@ -72,6 +72,7 @@ export default function Settings({
   const [domainBusy, setDomainBusy] = useState(null);
   const [domainFeedback, setDomainFeedback] = useState(null);
   const [copiedKey, setCopiedKey] = useState(null);
+  const [copyFailedKey, setCopyFailedKey] = useState(null);
 
   const loadAll = useCallback(async () => {
     setLoading(true);
@@ -109,19 +110,30 @@ export default function Settings({
     providersByName[item.provider] = item;
   }
 
-  const webhookUrl =
-    typeof window !== "undefined"
+  const tenantSlug =
+    tenantConfig?.tenant?.slug || statusData?.tenant_slug || user?.tenant_slug || "";
+  const webhookUrl = tenantConfig?.single_host_mode
+    ? tenantConfig?.tenant?.webhook_url ||
+      (typeof window !== "undefined"
+        ? `${window.location.protocol}//${window.location.host}/webhook/intercom/${tenantSlug}`
+        : `/webhook/intercom/${tenantSlug}`)
+    : typeof window !== "undefined"
       ? `${window.location.protocol}//${window.location.host}/webhook/intercom`
       : "/webhook/intercom";
 
   const copyText = async (key, text) => {
     if (!text) return;
+    setCopyFailedKey(null);
+    if (!navigator.clipboard?.writeText) {
+      setCopyFailedKey(key);
+      return;
+    }
     try {
-      await navigator.clipboard?.writeText(text);
+      await navigator.clipboard.writeText(text);
       setCopiedKey(key);
       setTimeout(() => setCopiedKey(null), 1500);
     } catch {
-      /* Clipboard may be unavailable in headless environments. */
+      setCopyFailedKey(key);
     }
   };
 
@@ -607,6 +619,11 @@ export default function Settings({
                     {copiedKey === "webhook" ? "Copied" : "Copy"}
                   </Button>
                 </div>
+                {copyFailedKey === "webhook" && (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    Clipboard unavailable. Select and copy the URL above manually.
+                  </p>
+                )}
               </div>
 
               <div className="flex flex-col gap-3 sm:flex-row sm:items-end">
@@ -772,6 +789,11 @@ export default function Settings({
                         {copiedKey === "txt-val" ? "Copied" : "Copy value"}
                       </Button>
                     </div>
+                    {copyFailedKey === "txt-val" && (
+                      <p role="status" className="mt-1 text-xs text-muted-foreground">
+                        Clipboard unavailable. Select and copy the TXT value below manually.
+                      </p>
+                    )}
                     <dl className="mt-2 grid gap-1.5 sm:grid-cols-[80px_1fr]">
                       <dt className="text-muted-foreground">Host</dt>
                       <dd className="break-all font-mono text-foreground">

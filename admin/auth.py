@@ -99,6 +99,8 @@ def enforce_admin_host(request: Request) -> None:
     """Restrict /admin/* endpoints to admin.{BASE_DOMAIN} in multi-tenant/production mode."""
     if not (settings.BASE_DOMAIN.strip() or settings.PRODUCTION_MODE):
         return
+    if settings.SINGLE_HOST_MODE and not settings.BASE_DOMAIN.strip():
+        return
 
     expected = admin_hostname()
     actual = normalize_host(request.headers.get("host"))

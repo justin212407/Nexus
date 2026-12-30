@@ -132,18 +132,45 @@ export async function fetchTenantConfig() {
   }
 }
 
-export async function fetchAuthMe() {
+export async function fetchAuthMe({ commitCsrf = true } = {}) {
   const data = await apiRequest("/auth/me", { skipAuthRedirect: true });
+  if (commitCsrf && data?.csrf_token) {
+    setCsrfToken(data.csrf_token);
+  }
+  return data;
+}
+
+export async function loginUser({ email, password, tenant_slug }) {
+  const payload = { email, password };
+  if (tenant_slug && tenant_slug.trim()) {
+    payload.tenant_slug = tenant_slug.trim().toLowerCase();
+  }
+  const data = await apiRequest("/auth/login", {
+    method: "POST",
+    body: JSON.stringify(payload),
+    skipAuthRedirect: true,
+  });
   if (data?.csrf_token) {
     setCsrfToken(data.csrf_token);
   }
   return data;
 }
 
-export async function loginUser({ email, password }) {
-  const data = await apiRequest("/auth/login", {
+export async function verifyMfaChallenge({
+  mfa_challenge_token,
+  code,
+  recovery_code,
+}) {
+  const payload = { mfa_challenge_token };
+  if (code && code.trim()) {
+    payload.code = code.trim();
+  }
+  if (recovery_code && recovery_code.trim()) {
+    payload.recovery_code = recovery_code.trim();
+  }
+  const data = await apiRequest("/auth/mfa/verify", {
     method: "POST",
-    body: JSON.stringify({ email, password }),
+    body: JSON.stringify(payload),
     skipAuthRedirect: true,
   });
   if (data?.csrf_token) {
@@ -202,10 +229,14 @@ export async function resendVerificationEmail({ email, slug }) {
   });
 }
 
-export async function requestPasswordReset(email) {
+export async function requestPasswordReset(email, tenant_slug) {
+  const payload = { email };
+  if (tenant_slug && tenant_slug.trim()) {
+    payload.tenant_slug = tenant_slug.trim().toLowerCase();
+  }
   return apiRequest("/auth/password-reset/request", {
     method: "POST",
-    body: JSON.stringify({ email }),
+    body: JSON.stringify(payload),
     skipAuthRedirect: true,
   });
 }

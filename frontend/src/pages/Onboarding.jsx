@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
+  Copy,
   Cpu,
   GitBranch,
   MessageSquare,
@@ -96,6 +97,32 @@ export default function Onboarding({
 
   const [busyAction, setBusyAction] = useState(null);
   const [stepFeedback, setStepFeedback] = useState({});
+  const [webhookCopyState, setWebhookCopyState] = useState(null);
+
+  const isSingleHost = Boolean(tenantConfig?.single_host_mode);
+  const tenantSlug =
+    tenantConfig?.tenant?.slug || statusData?.tenant_slug || user?.tenant_slug || "";
+  const singleHostWebhookUrl = isSingleHost
+    ? tenantConfig?.tenant?.webhook_url ||
+      (tenantSlug
+        ? `${typeof window !== "undefined" ? window.location.origin : ""}/webhook/intercom/${tenantSlug}`
+        : "")
+    : "";
+
+  const handleCopyWebhookUrl = async () => {
+    if (!singleHostWebhookUrl) return;
+    if (!navigator.clipboard?.writeText) {
+      setWebhookCopyState("manual");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(singleHostWebhookUrl);
+      setWebhookCopyState("copied");
+      setTimeout(() => setWebhookCopyState(null), 1500);
+    } catch {
+      setWebhookCopyState("manual");
+    }
+  };
 
   const loadStatus = useCallback(async () => {
     setLoading(true);
@@ -321,6 +348,40 @@ export default function Onboarding({
             );
           })}
         </div>
+
+        {isSingleHost && singleHostWebhookUrl && (
+          <div className="mt-4 border-t pt-4">
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0 flex-1 space-y-1">
+                <Label htmlFor="onb-webhook-url" className="text-xs">
+                  Intercom webhook URL
+                </Label>
+                <div className="flex items-center gap-2">
+                  <Input
+                    id="onb-webhook-url"
+                    readOnly
+                    value={singleHostWebhookUrl}
+                    className="bg-muted/40 font-mono text-xs"
+                  />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={handleCopyWebhookUrl}
+                  >
+                    <Copy className="size-3.5" />
+                    {webhookCopyState === "copied" ? "Copied" : "Copy"}
+                  </Button>
+                </div>
+                {webhookCopyState === "manual" && (
+                  <p role="status" className="text-xs text-muted-foreground">
+                    Clipboard unavailable. Select and copy the URL above manually.
+                  </p>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </div>
 
       <section

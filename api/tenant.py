@@ -19,6 +19,7 @@ from pydantic import BaseModel, Field
 from api.stream import active_sse_connection_count
 from auth.audit import record_audit_event
 from auth.dependencies import AuthenticatedSession, require_csrf, require_session
+from auth.email import build_tenant_base_url
 from auth.rate_limit import get_client_ip
 from auth.sessions import format_utc, utc_now
 from config import settings
@@ -75,12 +76,22 @@ def _build_public_config(
 ) -> dict[str, Any]:
     """Build safe, unauthenticated host and tenant branding configuration."""
     base_domain = _configured_base_domain()
+    single_host_mode = bool(settings.SINGLE_HOST_MODE and not base_domain)
     admin_host = _configured_admin_host(base_domain)
-    multi_tenant = bool(base_domain or settings.PRODUCTION_MODE)
+    multi_tenant = bool(base_domain or settings.PRODUCTION_MODE or single_host_mode)
     host = normalize_host(request.headers.get("host"))
+    tenant_ctx = get_current_tenant()
 
     if force_role is not None:
         host_role = force_role
+    elif single_host_mode:
+        host_kind = getattr(request.state, "host_kind", None)
+        if host_kind == "admin":
+            host_role = "admin"
+        elif tenant_ctx is not None:
+            host_role = "tenant"
+        else:
+            host_role = "single_host"
     else:
         host_kind = getattr(request.state, "host_kind", None)
         if host_kind in ("admin", "apex", "tenant"):
@@ -96,7 +107,6 @@ def _build_public_config(
 
     tenant_payload: dict[str, Any] | None = None
     if host_role in ("tenant", "local"):
-        tenant_ctx = get_current_tenant()
         if tenant_ctx is not None:
             record = get_tenant_by_id(tenant_ctx.tenant_id)
             if record is not None and record.status != "deleted":
@@ -108,13 +118,21 @@ def _build_public_config(
                     "custom_domain": record.custom_domain,
                     "custom_domain_verified": record.custom_domain_verified,
                 }
+                if single_host_mode:
+                    public_base = build_tenant_base_url(record.slug, request).rstrip("/")
+                    tenant_payload["webhook_url"] = (
+                        f"{public_base}/webhook/intercom/{record.slug}"
+                    )
 
     return {
         "host_role": host_role,
+        "host_kind": host_role,
+        "single_host_mode": single_host_mode,
         "multi_tenant": multi_tenant,
         "production_mode": bool(settings.PRODUCTION_MODE),
         "demo_mode": bool(settings.DEMO_MODE),
         "signup_enabled": bool(settings.SIGNUP_ENABLED),
+        "turnstile_enabled": bool(settings.TURNSTILE_ENABLED),
         "turnstile_site_key": settings.TURNSTILE_SITE_KEY or "",
         "base_domain": base_domain,
         "tenant": tenant_payload,

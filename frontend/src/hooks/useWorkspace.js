@@ -65,30 +65,107 @@ export function useWorkspace() {
   };
 }
 
-const STORAGE_KEY = "nexus.review-drafts.v1";
-export function useDrafts() {
-  const [drafts, setDrafts] = useState(() => {
-    try {
-      const value = JSON.parse(sessionStorage.getItem(STORAGE_KEY) || "{}");
+const STORAGE_KEY_PREFIX = "nexus.drafts.v1";
+const LEGACY_STORAGE_KEY = "nexus.review-drafts.v1";
+
+export function draftsStorageKey(tenantId) {
+  return `${STORAGE_KEY_PREFIX}:${tenantId || "anon"}`;
+}
+
+export function clearTenantDrafts(tenantId) {
+  try {
+    sessionStorage.removeItem(draftsStorageKey(tenantId));
+  } catch {
+    /* Ignore storage errors in restricted environments. */
+  }
+}
+
+function readDraftsFromStorage(storageKey, tenantId = null, allowLegacyRecovery = false) {
+  try {
+    const raw = sessionStorage.getItem(storageKey);
+    if (raw !== null) {
+      const value = JSON.parse(raw || "{}");
       return value && typeof value === "object" && !Array.isArray(value)
         ? value
         : {};
-    } catch {
-      return {};
     }
-  });
+
+    // Recover unscoped legacy drafts only on non-shared origins (subdomain/local)
+    // where tenant ownership is established by the origin itself.
+    if (allowLegacyRecovery && tenantId) {
+      const legacyRaw = sessionStorage.getItem(LEGACY_STORAGE_KEY);
+      if (legacyRaw) {
+        const legacyValue = JSON.parse(legacyRaw || "{}");
+        if (
+          legacyValue &&
+          typeof legacyValue === "object" &&
+          !Array.isArray(legacyValue)
+        ) {
+          const migrated = {};
+          const prefix = `${tenantId}:`;
+          for (const [key, val] of Object.entries(legacyValue)) {
+            const scopedKey = key.startsWith(prefix) ? key : `${prefix}${key}`;
+            migrated[scopedKey] = val;
+          }
+          try {
+            sessionStorage.setItem(storageKey, JSON.stringify(migrated));
+            sessionStorage.removeItem(LEGACY_STORAGE_KEY);
+          } catch {
+            /* Keep legacy drafts intact and still return migrated in-memory drafts. */
+          }
+          return migrated;
+        }
+      }
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+export function useDrafts(tenantId = null, { allowLegacyRecovery = false } = {}) {
+  const storageKey = draftsStorageKey(tenantId);
+  const [state, setState] = useState(() => ({
+    key: storageKey,
+    drafts: readDraftsFromStorage(storageKey, tenantId, allowLegacyRecovery),
+  }));
   const [persistent, setPersistent] = useState(true);
+
+  if (state.key !== storageKey) {
+    setState({
+      key: storageKey,
+      drafts: readDraftsFromStorage(storageKey, tenantId, allowLegacyRecovery),
+    });
+  }
+
   useEffect(() => {
+    if (state.key !== storageKey) return;
     try {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify(drafts));
+      sessionStorage.setItem(storageKey, JSON.stringify(state.drafts));
       setPersistent(true);
     } catch {
       setPersistent(false);
     }
-  }, [drafts]);
+  }, [storageKey, state]);
+
   const updateDraft = useCallback(
-    (key, value) => setDrafts((previous) => ({ ...previous, [key]: value })),
-    [],
+    (key, value) =>
+      setState((previous) => {
+        const base =
+          previous.key === storageKey
+            ? previous.drafts
+            : readDraftsFromStorage(storageKey);
+        return {
+          key: storageKey,
+          drafts: { ...base, [key]: value },
+        };
+      }),
+    [storageKey],
   );
-  return { drafts, updateDraft, persistent };
+
+  return {
+    drafts: state.key === storageKey ? state.drafts : {},
+    updateDraft,
+    persistent,
+  };
 }

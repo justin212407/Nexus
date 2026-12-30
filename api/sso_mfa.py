@@ -35,6 +35,7 @@ from auth.rate_limit import auth_rate_limiter, get_client_ip
 from auth.sessions import (
     create_session,
     format_utc,
+    hash_token,
     set_session_cookie,
     utc_now,
 )
@@ -52,11 +53,11 @@ from auth.totp import (
     is_totp_enabled,
 )
 from config import settings
-from db.control import get_control_session
+from db.control import control_db_exists, get_control_session
 from security.hosts import is_host_allowed, normalize_host
 from tenants.context import get_current_tenant
 from tenants.secrets import SecretDecryptionError, SecretMasterKeyError
-from tenants.service import TenantRecord, get_tenant_by_id
+from tenants.service import TenantRecord, get_tenant_by_id, get_tenant_by_slug
 
 logger = logging.getLogger("nexus.auth.sso_mfa")
 
@@ -79,6 +80,10 @@ class MfaVerifyRequest(BaseModel):
     recovery_code: str | None = Field(default=None, max_length=32)
 
 
+def _is_single_host_mode() -> bool:
+    return bool(settings.SINGLE_HOST_MODE and not settings.BASE_DOMAIN.strip())
+
+
 def _require_active_tenant() -> TenantRecord:
     tenant_ctx = get_current_tenant()
     if tenant_ctx is None:
@@ -91,6 +96,30 @@ def _require_active_tenant() -> TenantRecord:
         raise HTTPException(status_code=403, detail="Tenant suspended")
     if tenant.status != "active":
         raise HTTPException(status_code=403, detail="Tenant is not active")
+    return tenant
+
+
+def _resolve_mfa_challenge_tenant(raw_token: str) -> TenantRecord:
+    cleaned = (raw_token or "").strip()
+    if not cleaned or not control_db_exists():
+        raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
+
+    token_digest = hash_token(cleaned)
+    with get_control_session() as conn:
+        row = conn.execute(
+            "SELECT tenant_id FROM mfa_challenges WHERE token_hash = ?",
+            (token_digest,),
+        ).fetchone()
+    if row is None:
+        raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
+
+    tenant = get_tenant_by_id(row["tenant_id"])
+    if tenant is None or tenant.status == "deleted":
+        raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
+    if tenant.status == "suspended":
+        raise HTTPException(status_code=403, detail="Tenant suspended")
+    if tenant.status != "active":
+        raise HTTPException(status_code=401, detail="Invalid or expired MFA challenge")
     return tenant
 
 
@@ -306,9 +335,13 @@ async def totp_disable(
 @router.post("/mfa/verify")
 async def mfa_verify(payload: MfaVerifyRequest, request: Request):
     """Complete a pending MFA login challenge using a TOTP or single-use recovery code."""
-    tenant = _require_active_tenant()
     client_ip = get_client_ip(request)
-    auth_rate_limiter.enforce_ip_and_email("mfa_verify", client_ip=client_ip)
+    if _is_single_host_mode():
+        auth_rate_limiter.enforce_ip_and_email("mfa_verify", client_ip=client_ip)
+        tenant = _resolve_mfa_challenge_tenant(payload.mfa_challenge_token)
+    else:
+        tenant = _require_active_tenant()
+        auth_rate_limiter.enforce_ip_and_email("mfa_verify", client_ip=client_ip)
 
     has_code = bool(payload.code and payload.code.strip())
     has_recovery = bool(payload.recovery_code and payload.recovery_code.strip())
@@ -414,7 +447,8 @@ async def mfa_verify(payload: MfaVerifyRequest, request: Request):
 @router.get("/oidc/providers")
 async def oidc_providers():
     """List enabled and configured OIDC SSO providers for the active tenant host."""
-    _require_active_tenant()
+    if not _is_single_host_mode():
+        _require_active_tenant()
     return {
         "enabled": bool(settings.OIDC_ENABLED),
         "providers": list_configured_providers(),
@@ -426,9 +460,19 @@ async def oidc_start(
     provider: str,
     request: Request,
     redirect: bool = Query(default=False),
+    tenant_slug: str | None = Query(default=None, max_length=63),
 ):
     """Start an OIDC Authorization Code + PKCE (S256) flow bound to the host tenant."""
-    tenant = _require_active_tenant()
+    if _is_single_host_mode() and tenant_slug and tenant_slug.strip():
+        tenant = get_tenant_by_slug(tenant_slug.strip().lower())
+        if tenant is None or tenant.status == "deleted":
+            raise HTTPException(status_code=404, detail="Tenant not found")
+        if tenant.status == "suspended":
+            raise HTTPException(status_code=403, detail="Tenant suspended")
+        if tenant.status != "active":
+            raise HTTPException(status_code=403, detail="Tenant is not active")
+    else:
+        tenant = _require_active_tenant()
     client_ip = get_client_ip(request)
     auth_rate_limiter.enforce_ip_and_email("oidc_start", client_ip=client_ip)
 
@@ -471,8 +515,12 @@ async def oidc_callback(
     error_description: str | None = Query(default=None),
 ):
     """Complete an OIDC callback: verify flow cookie, PKCE token exchange, RS256 ID token, and tenant user."""
-    tenant = _require_active_tenant()
+    single_host = _is_single_host_mode()
     client_ip = get_client_ip(request)
+    tenant: TenantRecord | None = None
+
+    if not single_host:
+        tenant = _require_active_tenant()
     auth_rate_limiter.enforce_ip_and_email("oidc_callback", client_ip=client_ip)
 
     try:
@@ -480,24 +528,48 @@ async def oidc_callback(
     except OidcError as exc:
         return _oidc_error_response(exc.status_code, exc.detail)
 
+    raw_cookie = request.cookies.get(OIDC_FLOW_COOKIE_NAME)
+
     if error:
+        audit_tenant_id = tenant.id if tenant is not None else None
+        if audit_tenant_id is None and raw_cookie and state:
+            try:
+                err_flow = verify_flow_cookie(
+                    raw_cookie,
+                    provider_config=provider_config,
+                    expected_tenant_id=None,
+                    expected_state=state,
+                )
+                audit_tenant_id = err_flow.tenant_id
+            except OidcError:
+                audit_tenant_id = None
         record_audit_event(
             action="auth.oidc_login_failed",
             actor_type="anonymous",
-            tenant_id=tenant.id,
+            tenant_id=audit_tenant_id,
             detail={"provider": provider_config.provider, "reason": "idp_error"},
             ip_address=client_ip,
         )
         return _oidc_error_response(401, "OIDC authentication was denied by the identity provider")
 
-    raw_cookie = request.cookies.get(OIDC_FLOW_COOKIE_NAME)
     try:
         flow = verify_flow_cookie(
             raw_cookie,
             provider_config=provider_config,
-            expected_tenant_id=tenant.id,
+            expected_tenant_id=tenant.id if tenant is not None else None,
             expected_state=state,
         )
+        if single_host:
+            resolved_tenant = get_tenant_by_id(flow.tenant_id)
+            if resolved_tenant is None or resolved_tenant.status == "deleted":
+                return _oidc_error_response(404, "Tenant not found")
+            if resolved_tenant.status == "suspended":
+                return _oidc_error_response(403, "Tenant suspended")
+            if resolved_tenant.status != "active":
+                return _oidc_error_response(403, "Tenant is not active")
+            tenant = resolved_tenant
+
+        assert tenant is not None
         expected_redirect_uri = _build_oidc_callback_uri(
             request,
             tenant.slug,
@@ -531,7 +603,7 @@ async def oidc_callback(
         record_audit_event(
             action="auth.oidc_login_failed",
             actor_type="anonymous",
-            tenant_id=tenant.id,
+            tenant_id=tenant.id if tenant is not None else None,
             detail={"provider": provider_config.provider, "reason": exc.reason},
             ip_address=client_ip,
         )

@@ -24,7 +24,7 @@ import AgentStatus from "./components/AgentStatus";
 import Insights from "./components/Insights";
 import DemoLab from "./components/DemoLab";
 import { useIsMobile } from "./hooks/use-mobile";
-import { useDrafts, useWorkspace } from "./hooks/useWorkspace";
+import { clearTenantDrafts, useDrafts, useWorkspace } from "./hooks/useWorkspace";
 import {
   clearAuthState,
   fetchAdminMe,
@@ -87,8 +87,23 @@ const SCENARIOS = [
   ["stripe_outage", "Stripe Outage"],
 ];
 
+const SESSION_SYNC_KEY = "nexus.session_sync";
+
+function emitSessionSync(tenantId) {
+  try {
+    localStorage.setItem(
+      SESSION_SYNC_KEY,
+      JSON.stringify({ tenant_id: tenantId || null, ts: Date.now() }),
+    );
+  } catch {
+    /* Ignore storage errors in restricted environments. */
+  }
+}
+
 const FALLBACK_TENANT_CONFIG = {
+  _isFallback: true,
   host_role: "local",
+  single_host_mode: false,
   multi_tenant: false,
   production_mode: false,
   demo_mode: true,
@@ -114,6 +129,9 @@ export default function App() {
   const [adminUser, setAdminUser] = useState(null);
   const [bootstrapping, setBootstrapping] = useState(true);
   const [authNotice, setAuthNotice] = useState(null);
+  const configGenRef = useRef(0);
+  const userRef = useRef(null);
+  userRef.current = user;
 
   const navigatePath = useCallback((nextPath, { replace = false } = {}) => {
     const target = nextPath || "/";
@@ -135,8 +153,10 @@ export default function App() {
   }, []);
 
   const refreshTenantConfig = useCallback(async () => {
+    const gen = ++configGenRef.current;
     try {
       const cfg = await fetchTenantConfig();
+      if (gen !== configGenRef.current) return null;
       setTenantConfig(cfg);
       return cfg;
     } catch {
@@ -147,6 +167,7 @@ export default function App() {
   useEffect(() => {
     let active = true;
     async function bootstrap() {
+      const gen = ++configGenRef.current;
       setBootstrapping(true);
       let cfg = FALLBACK_TENANT_CONFIG;
       try {
@@ -154,32 +175,39 @@ export default function App() {
       } catch {
         cfg = FALLBACK_TENANT_CONFIG;
       }
-      if (!active) return;
+      if (!active || gen !== configGenRef.current) return;
       setTenantConfig(cfg);
 
       const currentPath = readPathname();
       const isAdminRoute =
         cfg.host_role === "admin" ||
-        (!cfg.multi_tenant &&
+        ((cfg.single_host_mode || !cfg.multi_tenant) &&
           (currentPath === "/admin" || currentPath.startsWith("/admin/")));
 
       if (isAdminRoute) {
         try {
           const me = await fetchAdminMe();
-          if (active) setAdminUser(me);
+          if (active && gen === configGenRef.current) setAdminUser(me);
         } catch {
-          if (active) setAdminUser(null);
+          if (active && gen === configGenRef.current) setAdminUser(null);
         }
-      } else if (cfg.host_role === "tenant" || cfg.host_role === "local") {
+      } else if (
+        cfg.single_host_mode ||
+        cfg.host_role === "tenant" ||
+        cfg.host_role === "local"
+      ) {
         try {
-          const me = await fetchAuthMe();
-          if (active) setUser(me);
+          const me = await fetchAuthMe({ commitCsrf: false });
+          if (active && gen === configGenRef.current) {
+            if (me?.csrf_token) setCsrfToken(me.csrf_token);
+            setUser(me);
+          }
         } catch {
-          if (active) setUser(null);
+          if (active && gen === configGenRef.current) setUser(null);
         }
       }
 
-      if (active) setBootstrapping(false);
+      if (active && gen === configGenRef.current) setBootstrapping(false);
     }
 
     bootstrap();
@@ -188,9 +216,11 @@ export default function App() {
     };
   }, []);
 
+  const isSingleHost = Boolean(tenantConfig?.single_host_mode);
+
   const isLocalAdminPath =
     tenantConfig &&
-    !tenantConfig.multi_tenant &&
+    (isSingleHost || !tenantConfig.multi_tenant) &&
     (pathname === "/admin" || pathname.startsWith("/admin/"));
 
   const effectiveHostRole =
@@ -198,7 +228,7 @@ export default function App() {
       ? "admin"
       : tenantConfig?.host_role || "local";
 
-  // Refresh admin session when navigating into /admin in local mode.
+  // Refresh admin session when navigating into /admin in local or single-host mode.
   useEffect(() => {
     if (!bootstrapping && isLocalAdminPath && !adminUser) {
       fetchAdminMe()
@@ -206,6 +236,92 @@ export default function App() {
         .catch(() => setAdminUser(null));
     }
   }, [bootstrapping, isLocalAdminPath, adminUser]);
+
+  // Synchronize login/logout/workspace switches across open browser tabs on the same origin.
+  useEffect(() => {
+    const handleStorage = async (event) => {
+      if (event.key !== SESSION_SYNC_KEY) return;
+      const currentPath = readPathname();
+      if (currentPath === "/admin" || currentPath.startsWith("/admin/")) {
+        return;
+      }
+
+      let syncedTenantId = null;
+      if (event.newValue) {
+        try {
+          const parsed = JSON.parse(event.newValue);
+          syncedTenantId = parsed?.tenant_id || null;
+        } catch {
+          syncedTenantId = null;
+        }
+      }
+
+      const previousTenantId = userRef.current?.tenant_id || null;
+      if (syncedTenantId === previousTenantId && syncedTenantId !== null) {
+        return;
+      }
+
+      const gen = ++configGenRef.current;
+      if (previousTenantId) {
+        clearTenantDrafts(previousTenantId);
+      }
+      clearAuthState();
+      setUser(null);
+
+      try {
+        let nextConfig = null;
+        try {
+          nextConfig = await fetchTenantConfig();
+        } catch {
+          nextConfig = null;
+        }
+        if (gen !== configGenRef.current) return;
+        if (nextConfig) {
+          setTenantConfig(nextConfig);
+        } else {
+          setTenantConfig((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  host_role: prev.single_host_mode ? "single_host" : prev.host_role,
+                  tenant: null,
+                  webhook_url: null,
+                }
+              : prev,
+          );
+        }
+
+        try {
+          const me = await fetchAuthMe({ commitCsrf: false });
+          if (gen !== configGenRef.current) return;
+          if (me?.csrf_token) setCsrfToken(me.csrf_token);
+          setUser(me);
+          setAuthNotice(null);
+        } catch {
+          if (gen !== configGenRef.current) return;
+          setUser(null);
+          const current = readPathname();
+          if (
+            !isAuthPublicPath(current) &&
+            !isLegalPublicPath(current) &&
+            (current === "/onboarding" ||
+              current === "/settings" ||
+              (!nextConfig?.single_host_mode && nextConfig?.host_role === "tenant"))
+          ) {
+            setAuthNotice("Your session changed in another tab. Please sign in again.");
+            navigatePath("/login", { replace: true });
+          }
+        }
+      } finally {
+        if (gen === configGenRef.current) {
+          setBootstrapping(false);
+        }
+      }
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, [navigatePath]);
 
   // Register global 401 handler without redirect loops.
   useEffect(() => {
@@ -219,8 +335,21 @@ export default function App() {
         return;
       }
 
+      const previousTenantId = userRef.current?.tenant_id || null;
+      if (previousTenantId) {
+        clearTenantDrafts(previousTenantId);
+      }
+      configGenRef.current += 1;
       setUser(null);
-      if (effectiveHostRole === "tenant" || tenantConfig?.multi_tenant) {
+      if (isSingleHost) {
+        emitSessionSync(null);
+        refreshTenantConfig();
+      }
+      if (
+        isSingleHost ||
+        effectiveHostRole === "tenant" ||
+        tenantConfig?.multi_tenant
+      ) {
         const current = readPathname();
         if (!isAuthPublicPath(current) && !isLegalPublicPath(current)) {
           setAuthNotice("Your session expired. Please sign in again.");
@@ -229,55 +358,85 @@ export default function App() {
       }
     });
     return () => setUnauthorizedHandler(null);
-  }, [effectiveHostRole, tenantConfig?.multi_tenant, navigatePath]);
+  }, [
+    effectiveHostRole,
+    isSingleHost,
+    tenantConfig?.multi_tenant,
+    navigatePath,
+    refreshTenantConfig,
+  ]);
 
   // Redirect unauthenticated users on protected tenant routes to /login once.
   useEffect(() => {
+    if (bootstrapping || user) return;
+    if (isSingleHost) {
+      if (pathname === "/onboarding" || pathname === "/settings") {
+        navigatePath("/login", { replace: true });
+      }
+      return;
+    }
     if (
-      !bootstrapping &&
       effectiveHostRole === "tenant" &&
-      !user &&
       !isAuthPublicPath(pathname) &&
       !isLegalPublicPath(pathname)
     ) {
       navigatePath("/login", { replace: true });
     }
-  }, [bootstrapping, effectiveHostRole, user, pathname, navigatePath]);
+  }, [bootstrapping, effectiveHostRole, isSingleHost, user, pathname, navigatePath]);
 
   // Redirect already authenticated tenant user away from /login.
   useEffect(() => {
     if (
       !bootstrapping &&
-      effectiveHostRole === "tenant" &&
+      (isSingleHost || effectiveHostRole === "tenant") &&
       user &&
       pathname === "/login"
     ) {
       navigatePath("/", { replace: true });
     }
-  }, [bootstrapping, effectiveHostRole, user, pathname, navigatePath]);
+  }, [bootstrapping, effectiveHostRole, isSingleHost, user, pathname, navigatePath]);
 
   const handleLoginSuccess = useCallback(
-    (result) => {
+    async (result) => {
       if (result?.csrf_token) {
         setCsrfToken(result.csrf_token);
       }
-      setUser(result?.user || result || null);
+      const nextUser = result?.user || result || null;
+      const previousTenantId = userRef.current?.tenant_id || null;
+      if (previousTenantId && previousTenantId !== nextUser?.tenant_id) {
+        clearTenantDrafts(previousTenantId);
+      }
+      configGenRef.current += 1;
+      setUser(nextUser);
       setAuthNotice(null);
+      if (tenantConfig?.single_host_mode) {
+        emitSessionSync(nextUser?.tenant_id || null);
+        await refreshTenantConfig();
+      }
       navigatePath("/");
     },
-    [navigatePath],
+    [navigatePath, refreshTenantConfig, tenantConfig?.single_host_mode],
   );
 
   const handleLogout = useCallback(async () => {
+    const previousTenantId = userRef.current?.tenant_id || null;
     try {
       await logoutUser();
     } catch {
       clearAuthState();
     }
+    if (previousTenantId) {
+      clearTenantDrafts(previousTenantId);
+    }
+    configGenRef.current += 1;
     setUser(null);
+    if (tenantConfig?.single_host_mode) {
+      emitSessionSync(null);
+      await refreshTenantConfig();
+    }
     setAuthNotice("You have signed out.");
     navigatePath("/login");
-  }, [navigatePath]);
+  }, [navigatePath, refreshTenantConfig, tenantConfig?.single_host_mode]);
 
   const handleAdminLoginSuccess = useCallback(
     (result) => {
@@ -325,7 +484,7 @@ export default function App() {
     );
   }
 
-  // Public legal, security, and pilot status routes (accessible on apex, tenant, and local hosts)
+  // Public legal, security, and pilot status routes (accessible on apex, tenant, single-host, and local hosts)
   if (isLegalPublicPath(pathname)) {
     return (
       <Legal
@@ -335,6 +494,86 @@ export default function App() {
         onNavigate={navigatePath}
       />
     );
+  }
+
+  // 1b. Single-Host Multi-Tenant Mode (public marketing/auth + session-bound workspace on one origin)
+  if (isSingleHost) {
+    if (pathname === "/signup") {
+      return <Signup tenantConfig={tenantConfig} onNavigate={navigatePath} />;
+    }
+    if (pathname === "/verify-email") {
+      return (
+        <VerifyEmail tenantConfig={tenantConfig} onNavigate={navigatePath} />
+      );
+    }
+    if (pathname === "/reset-password") {
+      return (
+        <ResetPassword tenantConfig={tenantConfig} onNavigate={navigatePath} />
+      );
+    }
+    if (pathname === "/login") {
+      return (
+        <Login
+          tenantConfig={tenantConfig}
+          onLoginSuccess={handleLoginSuccess}
+          onNavigate={navigatePath}
+          notice={authNotice}
+        />
+      );
+    }
+    if (pathname === "/onboarding") {
+      if (!user) {
+        return (
+          <Login
+            tenantConfig={tenantConfig}
+            onLoginSuccess={handleLoginSuccess}
+            onNavigate={navigatePath}
+            notice={authNotice}
+          />
+        );
+      }
+      return (
+        <Onboarding
+          tenantConfig={tenantConfig}
+          user={user}
+          onNavigate={navigatePath}
+          onLogout={handleLogout}
+        />
+      );
+    }
+    if (pathname === "/settings") {
+      if (!user) {
+        return (
+          <Login
+            tenantConfig={tenantConfig}
+            onLoginSuccess={handleLoginSuccess}
+            onNavigate={navigatePath}
+            notice={authNotice}
+          />
+        );
+      }
+      return (
+        <Settings
+          tenantConfig={tenantConfig}
+          user={user}
+          onNavigate={navigatePath}
+          onLogout={handleLogout}
+          onConfigRefresh={refreshTenantConfig}
+        />
+      );
+    }
+    if (user) {
+      return (
+        <DashboardWorkspace
+          key={user.tenant_id || "anon"}
+          tenantConfig={tenantConfig}
+          user={user}
+          onNavigatePath={navigatePath}
+          onLogout={handleLogout}
+        />
+      );
+    }
+    return <Marketing tenantConfig={tenantConfig} onNavigate={navigatePath} />;
   }
 
   // 2. Apex Host (Marketing, Signup, Verify Email, Reset Password)
@@ -413,6 +652,7 @@ export default function App() {
     }
     return (
       <DashboardWorkspace
+        key={user?.tenant_id || "anon"}
         tenantConfig={tenantConfig}
         user={user}
         onNavigatePath={navigatePath}
@@ -472,6 +712,7 @@ export default function App() {
 
   return (
     <DashboardWorkspace
+      key={user?.tenant_id || tenantConfig?.tenant?.id || "anon"}
       tenantConfig={tenantConfig}
       user={user}
       onNavigatePath={navigatePath}
@@ -481,6 +722,7 @@ export default function App() {
 }
 
 function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
+  const activeTenantId = user?.tenant_id || tenantConfig?.tenant?.id || null;
   const workspace = useWorkspace();
   const {
     tickets,
@@ -492,7 +734,13 @@ function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
     events,
     updatedAt,
   } = workspace;
-  const { drafts, updateDraft, persistent } = useDrafts();
+  const { drafts, updateDraft, persistent } = useDrafts(activeTenantId, {
+    allowLegacyRecovery: Boolean(
+      tenantConfig &&
+        !tenantConfig._isFallback &&
+        tenantConfig.single_host_mode === false,
+    ),
+  });
   const isMobile = useIsMobile();
   const [view, setView] = useState(readView);
   const [selectedId, setSelectedId] = useState(null);
@@ -616,7 +864,9 @@ function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
     }
   };
   const draft = selected
-    ? (drafts[draftKey(selected.environment || "legacy", selected)] ??
+    ? (drafts[
+        draftKey(selected.environment || "legacy", selected, activeTenantId)
+      ] ??
       selected.brief?.draft_customer_response ??
       "")
     : "";
@@ -656,7 +906,7 @@ function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
         response={draft}
         onResponse={(value) =>
           updateDraft(
-            draftKey(selected.environment || "legacy", selected),
+            draftKey(selected.environment || "legacy", selected, activeTenantId),
             value,
           )
         }

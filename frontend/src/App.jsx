@@ -101,6 +101,7 @@ function emitSessionSync(tenantId) {
 }
 
 const FALLBACK_TENANT_CONFIG = {
+  _isFallback: true,
   host_role: "local",
   single_host_mode: false,
   multi_tenant: false,
@@ -734,7 +735,11 @@ function DashboardWorkspace({ tenantConfig, user, onNavigatePath, onLogout }) {
     updatedAt,
   } = workspace;
   const { drafts, updateDraft, persistent } = useDrafts(activeTenantId, {
-    allowLegacyRecovery: !tenantConfig?.single_host_mode,
+    allowLegacyRecovery: Boolean(
+      tenantConfig &&
+        !tenantConfig._isFallback &&
+        tenantConfig.single_host_mode === false,
+    ),
   });
   const isMobile = useIsMobile();
   const [view, setView] = useState(readView);

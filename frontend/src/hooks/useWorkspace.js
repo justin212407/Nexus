@@ -107,8 +107,12 @@ function readDraftsFromStorage(storageKey, tenantId = null, allowLegacyRecovery 
             const scopedKey = key.startsWith(prefix) ? key : `${prefix}${key}`;
             migrated[scopedKey] = val;
           }
-          sessionStorage.setItem(storageKey, JSON.stringify(migrated));
-          sessionStorage.removeItem(LEGACY_STORAGE_KEY);
+          try {
+            sessionStorage.setItem(storageKey, JSON.stringify(migrated));
+            sessionStorage.removeItem(LEGACY_STORAGE_KEY);
+          } catch {
+            /* Keep legacy drafts intact and still return migrated in-memory drafts. */
+          }
           return migrated;
         }
       }
